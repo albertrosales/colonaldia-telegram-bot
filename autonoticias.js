@@ -157,8 +157,13 @@ async function candidatosDeFuente(fuente) {
     try {
       const items = parsearRss(await traer(fuente.rss), fuente)
         .filter(i => { const h = horasDesde(i.fecha); return h === null || h <= MAX_HORAS; });
-      if (items.length) return items.slice(0, 25);
-      log(`[${fuente.nombre}] RSS sin noticias recientes; reviso la portada.`);
+      if (items.length >= 5) return items.slice(0, 25);
+      log(`[${fuente.nombre}] RSS con pocas noticias recientes (${items.length}); también reviso la portada.`);
+      try {
+        const extra = parsearPortada(await traer(fuente.url), fuente);
+        const vistos = new Set(items.map(i => normalizarUrl(i.link)));
+        return [...items, ...extra.filter(i => !vistos.has(normalizarUrl(i.link)))].slice(0, 40);
+      } catch { if (items.length) return items; }
     } catch (e) {
       log(`[${fuente.nombre}] RSS falló (${e.message}); reviso la portada.`);
     }
@@ -239,7 +244,7 @@ async function extraerPalabrasClave(titulo, cuerpo) {
     model: MODELO_RAPIDO,
     response_format: { type: 'json_object' },
     messages: [
-      { role: 'system', content: 'Extrae de 2 a 4 términos de búsqueda cortos que identifiquen el HECHO concreto (personas, instituciones, lugares, tema). Responde SOLO {"terminos": ["..."]}.' },
+      { role: 'system', content: 'Extrae de 2 a 4 términos de búsqueda cortos que identifiquen el HECHO concreto (personas, instituciones, lugares, tema). Responde SOLO un JSON: {"terminos": ["..."]}.' },
       { role: 'user', content: `Título: ${titulo}\n\n${cuerpo.slice(0, 3000)}` },
     ],
   });
@@ -263,7 +268,7 @@ async function buscarPosibleDuplicado(titulo, cuerpo) {
     model: MODELO_RAPIDO,
     response_format: { type: 'json_object' },
     messages: [
-      { role: 'system', content: 'Te doy una noticia nueva y títulos ya publicados. Responde SOLO {"duplicado": true/false, "indice": N|null}: true solo si un título trata del MISMO hecho concreto (mismo suceso, personas y lugar).' },
+      { role: 'system', content: 'Te doy una noticia nueva y títulos ya publicados. Responde SOLO un JSON: {"duplicado": true/false, "indice": N|null}: true solo si un título trata del MISMO hecho concreto (mismo suceso, personas y lugar).' },
       { role: 'user', content: JSON.stringify({ tituloNuevo: titulo, cuerpoNuevo: cuerpo.slice(0, 3000), publicados: cands.map(x => x.titulo) }) },
     ],
   });
@@ -329,7 +334,7 @@ async function elegirNoticias(candidatos, titulosPublicados, cuantas) {
           'EXCLUYE: columnas de opinión, editoriales, horóscopos, farándula, contenido patrocinado, galerías, ' +
           'videos sin texto, deportes menores, notas internacionales sin relación con Honduras, notas viejas, ' +
           'y cualquier tema que ya aparezca en la lista "ya_publicado". No elijas dos titulares sobre el mismo hecho. ' +
-          `Devuelve hasta ${cuantas} índices. Responde SOLO {"elegidos": [i, j, ...]}.`,
+          `Devuelve hasta ${cuantas} índices. Responde SOLO un JSON: {"elegidos": [i, j, ...]}.`,
       },
       {
         role: 'user',
