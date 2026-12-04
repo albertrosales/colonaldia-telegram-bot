@@ -15,6 +15,7 @@ import OpenAI from 'openai';
 import fetch from 'node-fetch';
 import FormData from 'form-data';
 import * as cheerio from 'cheerio';
+import sharp from 'sharp';
 import { TwitterApi } from 'twitter-api-v2';
 import { pathToFileURL } from 'node:url';
 
@@ -293,9 +294,16 @@ async function buscarPosibleDuplicado(titulo, cuerpo) {
 }
 
 async function subirImagen(url, credito) {
-  const { buffer, tipo } = await traer(url, { como: 'buffer', timeout: 30000 });
-  if (buffer.length < 5000) throw new Error('imagen demasiado pequeña');
-  const ext = /png/.test(tipo || url) ? 'png' : /webp/.test(tipo || url) ? 'webp' : 'jpg';
+  const original = await traer(url, { como: 'buffer', timeout: 30000 });
+  if (original.buffer.length < 5000) throw new Error('imagen demasiado pequeña');
+  // Siempre a JPEG: el WordPress no acepta WebP/AVIF y X también lo prefiere
+  const buffer = await sharp(original.buffer).rotate()
+    .resize({ width: 1600, withoutEnlargement: true })
+    .flatten({ background: '#ffffff' })
+    .jpeg({ quality: 85, mozjpeg: true })
+    .toBuffer();
+  const tipo = 'image/jpeg';
+  const ext = 'jpg';
   const nombre = `auto-${Date.now()}.${ext}`;
   const form = new FormData();
   form.append('file', buffer, { filename: nombre, contentType: tipo || `image/${ext}` });
