@@ -75,3 +75,18 @@ confirmación.
 - El post se publica directo (`status: 'publish'`) en cuanto confirmas — no queda como borrador.
 - Si quieres que primero quede como borrador para revisar en WordPress antes de salir en vivo,
   se puede cambiar fácilmente (`status: 'draft'`).
+
+## Autonoticias (publicación automática)
+
+`autonoticias.js` corre como **Cron Job de Render** (no necesita la Mac). Cada corrida:
+
+1. Revisa La Tribuna, El Heraldo y TuNota (RSS si existe; si no, la portada).
+2. Descarta lo que ya está en colonaldia.hn (por enlace de origen y por tema).
+3. La IA elige lo más relevante (prioridad: Colón y zona norte/atlántica, luego nacional de alto interés).
+4. Lee el artículo, lo reescribe con palabras propias, con dateline y categorías, y agrega
+   "Con información de [Medio]" al final.
+5. Publica (o deja borrador) y te avisa por Telegram. Si no publicó nada, también te dice por qué.
+
+Render → New → Cron Job, este repo, build `npm install`, comando `node autonoticias.js`,
+horario `0 0,3,12,15,18,21 * * *` (6 AM a 9 PM de Honduras, cada 3 horas).
+Variables: las de arriba + las `AUTO_*` de `.env.example`. Para probar sin publicar: `AUTO_MODO_PRUEBA=si`.
