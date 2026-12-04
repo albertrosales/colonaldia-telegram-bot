@@ -464,9 +464,12 @@ async function procesarCandidato(cand, categorias, enlacesUsados) {
 }
 
 async function main() {
-  if (!OPENAI_API_KEY || !WP_URL || !WP_USER || !WP_APP_PASSWORD) {
-    console.error('Faltan variables: OPENAI_API_KEY, WP_URL, WP_USER, WP_APP_PASSWORD');
-    process.exit(1);
+  const requeridas = ['OPENAI_API_KEY', 'WP_URL', 'WP_USER', 'WP_APP_PASSWORD', 'TELEGRAM_BOT_TOKEN', 'ALLOWED_CHAT_ID'];
+  const faltan = requeridas.filter(k => !(process.env[k] || '').trim());
+  if (faltan.length) {
+    const parecidas = Object.keys(process.env).filter(k => /OPENAI|WP_|TELEGRAM|ALLOWED/i.test(k));
+    console.error(`Faltan variables: ${faltan.join(', ')}. Nombres que sí existen: ${parecidas.join(', ') || '(ninguno)'}`);
+    if (faltan.some(k => ['OPENAI_API_KEY', 'WP_URL', 'WP_USER', 'WP_APP_PASSWORD'].includes(k))) process.exit(1);
   }
   openai = new OpenAI({ apiKey: OPENAI_API_KEY });
   wpAuth = 'Basic ' + Buffer.from(`${WP_USER}:${WP_APP_PASSWORD}`).toString('base64');
