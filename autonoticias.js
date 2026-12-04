@@ -40,6 +40,7 @@ const USAR_IMAGEN = esSi(env('AUTO_IMAGEN', 'si'));              // foto del med
 const PUBLICAR_X = esSi(env('AUTO_PUBLICAR_X', 'no'));
 const MODO_PRUEBA = esSi(env('AUTO_MODO_PRUEBA', 'no'));
 const FORZAR = esSi(env('AUTO_IGNORAR_HORARIO', 'no'));
+const MOSTRAR_FUENTE = esSi(env('AUTO_MOSTRAR_FUENTE', 'si'));     // crédito visible (texto y pie de foto)
 
 const FUENTES_POR_DEFECTO = [
   { nombre: 'La Tribuna', url: 'https://www.latribuna.hn', rss: 'https://www.latribuna.hn/feed/' },
@@ -232,6 +233,7 @@ async function publicacionesRecientes() {
   for (const p of posts) {
     const html = p.content?.rendered || '';
     for (const m of html.matchAll(/href="([^"]+)"/g)) enlaces.add(normalizarUrl(m[1]));
+    for (const m of html.matchAll(/autonoticias-origen:\s*(\S+)/g)) enlaces.add(normalizarUrl(m[1]));
   }
   return {
     titulos: posts.map(p => limpiarHtml(p.title.rendered)),
@@ -290,6 +292,7 @@ async function subirImagen(url, credito) {
   });
   if (!res.ok) throw new Error(`subiendo imagen: ${res.status} ${await res.text()}`);
   const data = await res.json();
+  if (!credito) return { id: data.id, url: data.source_url };
   // Pie de foto con crédito
   await fetch(`${WP_URL}/wp-json/wp/v2/media/${data.id}`, {
     method: 'POST',
@@ -437,7 +440,9 @@ async function procesarCandidato(cand, categorias, enlacesUsados) {
   const cuerpoHtml =
     (nota.subtitulo ? `<p><em>${esc(nota.subtitulo)}</em></p>` : '') +
     parrafos.map(p => `<p>${esc(p)}</p>`).join('') +
-    `<p><small>${credito}</small></p>`;
+    (MOSTRAR_FUENTE ? `<p><small>${credito}</small></p>` : '') +
+    // Marca interna (no se ve en la página) para no repetir la misma nota
+    `<!-- autonoticias-origen: ${art.url} -->`;
 
   if (MODO_PRUEBA) {
     return { prueba: true, nota, fuente: cand.fuente, origen: art.url, imagen: art.imagen || cand.imagen };
@@ -446,7 +451,7 @@ async function procesarCandidato(cand, categorias, enlacesUsados) {
   let mediaId = null;
   const urlImagen = USAR_IMAGEN ? (art.imagen || cand.imagen) : null;
   if (urlImagen) {
-    try { mediaId = (await subirImagen(urlImagen, `Foto: ${cand.fuente}`)).id; }
+    try { mediaId = (await subirImagen(urlImagen, MOSTRAR_FUENTE ? `Foto: ${cand.fuente}` : null)).id; }
     catch (e) { log('Imagen no subida:', e.message); }
   }
 
