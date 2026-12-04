@@ -40,6 +40,8 @@ const USAR_IMAGEN = esSi(env('AUTO_IMAGEN', 'si'));              // foto del med
 const PUBLICAR_X = esSi(env('AUTO_PUBLICAR_X', 'no'));
 const MODO_PRUEBA = esSi(env('AUTO_MODO_PRUEBA', 'no'));
 const FORZAR = esSi(env('AUTO_IGNORAR_HORARIO', 'no'));
+// Prueba manual: publica el titular que contenga este texto (o esta URL), aunque sea viejo
+const FORZAR_NOTA = env('AUTO_FORZAR_NOTA', '');
 const MOSTRAR_FUENTE = esSi(env('AUTO_MOSTRAR_FUENTE', 'si'));     // crédito visible (texto y pie de foto)
 
 const FUENTES_POR_DEFECTO = [
@@ -416,13 +418,13 @@ async function avisar(html) {
 }
 
 // ── Proceso principal ─────────────────────────────────────────────────────
-async function procesarCandidato(cand, categorias, enlacesUsados) {
+async function procesarCandidato(cand, categorias, enlacesUsados, { ignorarAntiguedad = false } = {}) {
   const html = await traer(cand.link);
   const art = extraerArticulo(html, cand.link);
 
   if (art.texto.length < 400) return { saltar: 'texto muy corto o detrás de un muro de pago' };
   const h = horasDesde(art.fecha);
-  if (h !== null && h > MAX_HORAS) return { saltar: `es de hace ${Math.round(h)} horas` };
+  if (!ignorarAntiguedad && h !== null && h > MAX_HORAS) return { saltar: `es de hace ${Math.round(h)} horas` };
   if (enlacesUsados.has(normalizarUrl(art.url))) return { saltar: 'ya publicada (mismo enlace)' };
 
   const nota = await redactar(art, cand.fuente, categorias);
@@ -484,7 +486,7 @@ async function main() {
   openai = new OpenAI({ apiKey: OPENAI_API_KEY });
   wpAuth = 'Basic ' + Buffer.from(`${WP_USER}:${WP_APP_PASSWORD}`).toString('base64');
 
-  if (!FORZAR && !dentroDeHorario()) {
+  if (!FORZAR && !FORZAR_NOTA && !dentroDeHorario()) {
     log(`Fuera de horario (${HORARIO} hora de Honduras, ahora ${horaHonduras()}h). No publico.`);
     return;
   }
@@ -502,7 +504,20 @@ async function main() {
   }
 
   // La IA ordena por relevancia; pedimos de más por si algunos se descartan.
-  const orden = await elegirNoticias(candidatos, recientes.titulos, NOTICIAS_POR_CORRIDA * 4);
+  let orden;
+  const forzada = FORZAR_NOTA.toLowerCase();
+  if (forzada) {
+    const i = candidatos.findIndex(c => c.titulo.toLowerCase().includes(forzada) || c.link.toLowerCase().includes(forzada));
+    if (i === -1) {
+      log(`AUTO_FORZAR_NOTA: no encontré "${FORZAR_NOTA}" entre los titulares (o ya está publicada).`);
+      await avisar(`🧪 No encontré la noticia "${esc(FORZAR_NOTA)}" en las portadas, o ya está publicada en el sitio.`);
+      return;
+    }
+    orden = [i];
+    log('AUTO_FORZAR_NOTA:', candidatos[i].titulo, candidatos[i].link);
+  } else {
+    orden = await elegirNoticias(candidatos, recientes.titulos, NOTICIAS_POR_CORRIDA * 4);
+  }
   log(`La IA preseleccionó ${orden.length}: ${orden.map(i => candidatos[i].titulo).join(' | ')}`);
 
   const hechos = [];
@@ -511,7 +526,7 @@ async function main() {
     if (hechos.length >= NOTICIAS_POR_CORRIDA) break;
     const cand = candidatos[i];
     try {
-      const r = await procesarCandidato(cand, categorias, recientes.enlaces);
+      const r = await procesarCandidato(cand, categorias, recientes.enlaces, { ignorarAntiguedad: !!forzada });
       if (r.saltar) { saltadas.push(`${cand.titulo} — ${r.saltar}`); log('Saltada:', cand.titulo, '→', r.saltar); continue; }
       hechos.push(r);
       if (r.prueba) {
