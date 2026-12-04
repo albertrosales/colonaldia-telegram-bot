@@ -294,14 +294,15 @@ async function subirImagen(url, credito) {
   });
   if (!res.ok) throw new Error(`subiendo imagen: ${res.status} ${await res.text()}`);
   const data = await res.json();
-  if (!credito) return { id: data.id, url: data.source_url };
+  const extra = { buffer, tipo: (tipo || `image/${ext}`).split(';')[0] };
+  if (!credito) return { id: data.id, url: data.source_url, ...extra };
   // Pie de foto con crédito
   await fetch(`${WP_URL}/wp-json/wp/v2/media/${data.id}`, {
     method: 'POST',
     headers: { Authorization: wpAuth, 'Content-Type': 'application/json' },
     body: JSON.stringify({ caption: credito, alt_text: credito }),
   }).catch(() => {});
-  return { id: data.id, url: data.source_url };
+  return { id: data.id, url: data.source_url, ...extra };
 }
 
 async function crearPost({ titulo, descripcion, cuerpoHtml, categoriaIds, mediaId }) {
@@ -451,9 +452,10 @@ async function procesarCandidato(cand, categorias, enlacesUsados, { ignorarAntig
   }
 
   let mediaId = null;
+  let foto = null;
   const urlImagen = USAR_IMAGEN ? (art.imagen || cand.imagen) : null;
   if (urlImagen) {
-    try { mediaId = (await subirImagen(urlImagen, MOSTRAR_FUENTE ? `Foto: ${cand.fuente}` : null)).id; }
+    try { foto = await subirImagen(urlImagen, MOSTRAR_FUENTE ? `Foto: ${cand.fuente}` : null); mediaId = foto.id; }
     catch (e) { log('Imagen no subida:', e.message); }
   }
 
@@ -467,7 +469,14 @@ async function procesarCandidato(cand, categorias, enlacesUsados, { ignorarAntig
       if (X_API_KEY && X_API_SECRET && X_ACCESS_TOKEN && X_ACCESS_SECRET) {
         const x = new TwitterApi({ appKey: X_API_KEY, appSecret: X_API_SECRET, accessToken: X_ACCESS_TOKEN, accessSecret: X_ACCESS_SECRET }).readWrite;
         tuit = await redactarTuit(nota);
-        await x.v2.tweet(tuit);
+        let mediaIds;
+        if (foto?.buffer) {
+          try {
+            const tipoX = /png|webp|gif/.test(foto.tipo) ? foto.tipo : 'image/jpeg';
+            mediaIds = [await x.v2.uploadMedia(foto.buffer, { media_type: tipoX })];
+          } catch (e) { log('Foto no subida a X:', e.message); }
+        }
+        await x.v2.tweet({ text: tuit, ...(mediaIds ? { media: { media_ids: mediaIds } } : {}) });
       }
     } catch (e) { log('No se pudo publicar en X:', e.message); tuit = null; }
   }
