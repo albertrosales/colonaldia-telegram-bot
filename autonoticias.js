@@ -217,6 +217,18 @@ export function extraerArticulo(html, url) {
   };
 }
 
+// ── Departamentales ────────────────────────────────────────────────────────
+const CATEGORIA_DEPTOS = env('AUTO_CATEGORIA_DEPARTAMENTALES', 'Departamentales');
+const DEPTOS_ZONA = env('AUTO_DEPARTAMENTOS', 'Atlántida,Yoro,Colón').split(',').map(d => d.trim()).filter(Boolean);
+const quitarTildes = t => String(t || '').normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase().trim();
+export function esDeptoZona(nota) {
+  const deptos = DEPTOS_ZONA.map(quitarTildes);
+  if (deptos.includes(quitarTildes(nota.departamento))) return true;
+  // Respaldo: el dateline del primer párrafo ("Ciudad, Departamento: -")
+  const dateline = quitarTildes(String(nota.cuerpo || '').split(':')[0]).slice(0, 80);
+  return deptos.some(d => new RegExp(`(^|[ ,])${d}$`).test(dateline));
+}
+
 // ── WordPress ─────────────────────────────────────────────────────────────
 async function getCategories() {
   const res = await fetch(`${WP_URL}/wp-json/wp/v2/categories?per_page=100&_fields=id,name`);
@@ -383,6 +395,7 @@ async function redactar(articulo, fuente, categorias) {
           '"subtitulo" (bajada corta que amplía el título), ' +
           '"descripcion" (1-2 frases para SEO/redes), ' +
           '"cuerpo" (párrafos separados por doble salto de línea), ' +
+          '"departamento" (departamento de Honduras donde ocurrió el hecho, sin tilde ni acentos opcionales, ej. "Colón", "Atlántida"; "" si es nacional o de otro país), ' +
           `"categorias" (1 a 3 nombres EXACTOS de esta lista: ${categorias.map(x => x.name).join(', ')}).`,
       },
       {
@@ -437,6 +450,12 @@ async function procesarCandidato(cand, categorias, enlacesUsados, { ignorarAntig
   const nombres = Array.isArray(nota.categorias) ? nota.categorias : [nota.categorias].filter(Boolean);
   let catIds = nombres.map(n => categorias.find(c => c.name.toLowerCase() === String(n).toLowerCase())?.id).filter(Boolean);
   if (!catIds.length) catIds = [categorias[0].id];
+
+  // Noticias de los departamentos de la zona → también en "Departamentales"
+  if (esDeptoZona(nota)) {
+    const dep = categorias.find(c => quitarTildes(c.name) === quitarTildes(CATEGORIA_DEPTOS));
+    if (dep && !catIds.includes(dep.id)) catIds.push(dep.id);
+  }
 
   const credito = `Con información de <a href="${esc(art.url)}" target="_blank" rel="noopener">${esc(cand.fuente)}</a>.`;
   const parrafos = String(nota.cuerpo).split(/\n{2,}/).map(p => p.trim()).filter(Boolean);
