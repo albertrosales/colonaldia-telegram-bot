@@ -18,6 +18,7 @@ import * as cheerio from 'cheerio';
 import sharp from 'sharp';
 import { TwitterApi } from 'twitter-api-v2';
 import { pathToFileURL } from 'node:url';
+import { corregirDateline, buscarDepartamento, departamentosDeMunicipio, textoParaPrompt, norm } from './departamentos.js';
 
 // ── Configuración ──────────────────────────────────────────────────────────
 const {
@@ -394,9 +395,12 @@ async function redactar(articulo, fuente, categorias) {
           'Personas señaladas de delitos: "presunto", "supuesto".\n' +
           '- Tono afirmativo, claro, sin adornos. Primer párrafo: qué pasó, quién, dónde y cuándo. 3 a 7 párrafos.\n' +
           '- No menciones al otro medio dentro del texto (el crédito se agrega aparte).\n' +
-          '- Determina el lugar real del hecho a partir del texto. El primer párrafo empieza con el dateline ' +
-          '"Ciudad, Departamento: -" (o "Ciudad, País: -" si es fuera de Honduras). Si es un hecho nacional sin ' +
-          'ciudad clara, usa "Tegucigalpa, Francisco Morazán: -" solo si el texto lo indica; si no, "Honduras: -".\n' +
+          '- Determina el lugar real del hecho a partir del texto. El primer párrafo empieza con un dateline:\n' +
+          '  · Municipio o ciudad concreta: "Municipio, Departamento: -" (ej. "Tocoa, Colón: -", "Tegucigalpa, Francisco Morazán: -").\n' +
+          '  · Si la noticia habla del departamento en general (sin municipio concreto): solo "Departamento: -" ' +
+          '(ej. "Francisco Morazán: -", "Colón: -"). NUNCA repitas el departamento como si fuera ciudad ("Colón, Colón" está MAL).\n' +
+          '  · Hecho nacional: "Honduras: -". Fuera de Honduras: "Ciudad, País: -".\n' +
+          '  · El municipio debe pertenecer a ese departamento según esta lista oficial:\n' + textoParaPrompt() + '\n' +
           '- Si el texto original está incompleto, es publicidad, opinión o no es una noticia, responde {"apta": false, "motivo": "..."}.\n\n' +
           'Si es apta, responde SOLO un JSON con: "apta": true, ' +
           '"titulo" (informativo y concreto, distinto al original, sin comillas), ' +
@@ -454,6 +458,11 @@ async function procesarCandidato(cand, categorias, enlacesUsados, { ignorarAntig
 
   const dup = await buscarPosibleDuplicado(nota.titulo, nota.cuerpo);
   if (dup) return { saltar: `ya existe en el sitio: "${dup.titulo}"` };
+
+  // Corrige el lugar: sin repetir departamento y con el departamento correcto del municipio
+  const fix = corregirDateline(nota.cuerpo);
+  nota.cuerpo = fix.cuerpo;
+  if (fix.departamento) nota.departamento = fix.departamento;
 
   const nombres = Array.isArray(nota.categorias) ? nota.categorias : [nota.categorias].filter(Boolean);
   let catIds = nombres.map(n => categorias.find(c => c.name.toLowerCase() === String(n).toLowerCase())?.id).filter(Boolean);
