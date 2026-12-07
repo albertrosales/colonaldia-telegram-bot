@@ -26,8 +26,14 @@ const {
   TELEGRAM_BOT_TOKEN, ALLOWED_CHAT_ID,
 } = process.env;
 
-const MODELO_PRINCIPAL = process.env.OPENAI_MODEL || 'gpt-5.4';
-const MODELO_RAPIDO = process.env.OPENAI_MODEL_RAPIDO || 'gpt-4o-mini';
+// IA: OpenAI por defecto. Con GEMINI_API_KEY usa Gemini (endpoint compatible con OpenAI).
+const USAR_GEMINI = !!(process.env.GEMINI_API_KEY || '').trim();
+const MODELO_PRINCIPAL = USAR_GEMINI
+  ? (process.env.GEMINI_MODEL || 'gemini-2.5-flash')
+  : (process.env.OPENAI_MODEL || 'gpt-5.4');
+const MODELO_RAPIDO = USAR_GEMINI
+  ? (process.env.GEMINI_MODEL_RAPIDO || process.env.GEMINI_MODEL || 'gemini-2.5-flash-lite')
+  : (process.env.OPENAI_MODEL_RAPIDO || 'gpt-4o-mini');
 const ZONA_HORARIA = 'America/Tegucigalpa';
 
 const env = (k, d) => (process.env[k] ?? '').trim() || d;
@@ -521,14 +527,17 @@ async function procesarCandidato(cand, categorias, enlacesUsados, { ignorarAntig
 }
 
 async function main() {
-  const requeridas = ['OPENAI_API_KEY', 'WP_URL', 'WP_USER', 'WP_APP_PASSWORD', 'TELEGRAM_BOT_TOKEN', 'ALLOWED_CHAT_ID'];
+  const requeridas = [USAR_GEMINI ? 'GEMINI_API_KEY' : 'OPENAI_API_KEY', 'WP_URL', 'WP_USER', 'WP_APP_PASSWORD', 'TELEGRAM_BOT_TOKEN', 'ALLOWED_CHAT_ID'];
   const faltan = requeridas.filter(k => !(process.env[k] || '').trim());
   if (faltan.length) {
-    const parecidas = Object.keys(process.env).filter(k => /OPENAI|WP_|TELEGRAM|ALLOWED/i.test(k));
+    const parecidas = Object.keys(process.env).filter(k => /OPENAI|GEMINI|WP_|TELEGRAM|ALLOWED/i.test(k));
     console.error(`Faltan variables: ${faltan.join(', ')}. Nombres que sí existen: ${parecidas.join(', ') || '(ninguno)'}`);
-    if (faltan.some(k => ['OPENAI_API_KEY', 'WP_URL', 'WP_USER', 'WP_APP_PASSWORD'].includes(k))) process.exit(1);
+    if (faltan.some(k => ['OPENAI_API_KEY', 'GEMINI_API_KEY', 'WP_URL', 'WP_USER', 'WP_APP_PASSWORD'].includes(k))) process.exit(1);
   }
-  openai = new OpenAI({ apiKey: OPENAI_API_KEY });
+  openai = USAR_GEMINI
+    ? new OpenAI({ apiKey: process.env.GEMINI_API_KEY, baseURL: 'https://generativelanguage.googleapis.com/v1beta/openai/' })
+    : new OpenAI({ apiKey: OPENAI_API_KEY });
+  log(`IA: ${USAR_GEMINI ? 'Gemini' : 'OpenAI'} (${MODELO_PRINCIPAL} / ${MODELO_RAPIDO})`);
   wpAuth = 'Basic ' + Buffer.from(`${WP_USER}:${WP_APP_PASSWORD}`).toString('base64');
 
   if (!FORZAR && !FORZAR_NOTA && !dentroDeHorario()) {
