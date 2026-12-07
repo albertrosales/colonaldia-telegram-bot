@@ -29,10 +29,10 @@ const {
 // IA: OpenAI por defecto. Con GEMINI_API_KEY usa Gemini (endpoint compatible con OpenAI).
 const USAR_GEMINI = !!(process.env.GEMINI_API_KEY || '').trim();
 const MODELO_PRINCIPAL = USAR_GEMINI
-  ? (process.env.GEMINI_MODEL || 'gemini-2.5-flash')
+  ? (process.env.GEMINI_MODEL || 'gemini-3.5-flash-lite')
   : (process.env.OPENAI_MODEL || 'gpt-5.4');
 const MODELO_RAPIDO = USAR_GEMINI
-  ? (process.env.GEMINI_MODEL_RAPIDO || process.env.GEMINI_MODEL || 'gemini-2.5-flash-lite')
+  ? (process.env.GEMINI_MODEL_RAPIDO || process.env.GEMINI_MODEL || 'gemini-3.5-flash-lite')
   : (process.env.OPENAI_MODEL_RAPIDO || 'gpt-4o-mini');
 const ZONA_HORARIA = 'America/Tegucigalpa';
 
