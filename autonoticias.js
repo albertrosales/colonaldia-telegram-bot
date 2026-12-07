@@ -1,0 +1,618 @@
+// autonoticias.js — Publicación automática de noticias en colonaldia.hn
+//
+// Corre como Cron Job en Render (no necesita la Mac encendida). En cada corrida:
+//   1. Revisa las fuentes (RSS si existe; si no, la portada del medio).
+//   2. Descarta lo que ya se publicó en colonaldia.hn (por enlace de origen y por tema).
+//   3. La IA elige las noticias más relevantes para Colón / Honduras.
+//   4. Lee el artículo completo, lo reescribe con palabras propias y da crédito al medio.
+//   5. Lo publica en WordPress con imagen, categorías y autor; avisa por Telegram (y opcionalmente en X).
+//
+// Uso:  node autonoticias.js            (corrida normal)
+//       AUTO_MODO_PRUEBA=si node autonoticias.js   (redacta y avisa por Telegram, NO publica)
+
+import 'dotenv/config';
+import OpenAI from 'openai';
+import fetch from 'node-fetch';
+import FormData from 'form-data';
+import * as cheerio from 'cheerio';
+import sharp from 'sharp';
+import { TwitterApi } from 'twitter-api-v2';
+import { pathToFileURL } from 'node:url';
+import { corregirDateline, buscarDepartamento, departamentosDeMunicipio, textoParaPrompt, norm } from './departamentos.js';
+
+// ── Configuración ──────────────────────────────────────────────────────────
+const {
+  OPENAI_API_KEY, WP_URL, WP_USER, WP_APP_PASSWORD,
+  TELEGRAM_BOT_TOKEN, ALLOWED_CHAT_ID,
+} = process.env;
+
+// IA: OpenAI por defecto. Con GEMINI_API_KEY usa Gemini (endpoint compatible con OpenAI).
+const USAR_GEMINI = !!(process.env.GEMINI_API_KEY || '').trim();
+const MODELO_PRINCIPAL = USAR_GEMINI
+  ? (process.env.GEMINI_MODEL || 'gemini-3.5-flash-lite')
+  : (process.env.OPENAI_MODEL || 'gpt-5.4');
+const MODELO_RAPIDO = USAR_GEMINI
+  ? (process.env.GEMINI_MODEL_RAPIDO || process.env.GEMINI_MODEL || 'gemini-3.5-flash-lite')
+  : (process.env.OPENAI_MODEL_RAPIDO || 'gpt-4o-mini');
+const ZONA_HORARIA = 'America/Tegucigalpa';
+
+const env = (k, d) => (process.env[k] ?? '').trim() || d;
+const esSi = v => ['si', 'sí', 'true', '1', 'yes'].includes(String(v).toLowerCase());
+
+const NOTICIAS_POR_CORRIDA = Number(env('AUTO_NOTICIAS_POR_CORRIDA', '2'));
+const MAX_HORAS = Number(env('AUTO_MAX_HORAS', '12'));          // antigüedad máxima de la noticia
+const HORARIO = env('AUTO_HORARIO', '6-22');                     // horas (Honduras) en que publica
+const AUTOR_ID = Number(env('AUTO_AUTOR_ID', '0')) || null;      // autor en WordPress (opcional)
+const ESTADO = env('AUTO_ESTADO', 'publish');                    // publish | draft
+const USAR_IMAGEN = esSi(env('AUTO_IMAGEN', 'si'));              // foto del medio, con crédito
+const PUBLICAR_X = esSi(env('AUTO_PUBLICAR_X', 'no'));
+const MODO_PRUEBA = esSi(env('AUTO_MODO_PRUEBA', 'no'));
+const FORZAR = esSi(env('AUTO_IGNORAR_HORARIO', 'no'));
+// Prueba manual: publica el titular que contenga este texto (o esta URL), aunque sea viejo
+const FORZAR_NOTA = env('AUTO_FORZAR_NOTA', '');
+const MOSTRAR_FUENTE = esSi(env('AUTO_MOSTRAR_FUENTE', 'si'));     // crédito visible (texto y pie de foto)
+
+const FUENTES_POR_DEFECTO = [
+  { nombre: 'La Tribuna', url: 'https://www.latribuna.hn', rss: 'https://www.latribuna.hn/feed/' },
+  { nombre: 'El Heraldo', url: 'https://www.elheraldo.hn' },
+  { nombre: 'TuNota', url: 'https://tunota.com', rss: 'https://tunota.com/feed' },
+];
+// AUTO_FUENTES opcional, formato: Nombre|https://portada|https://rss ; Otro|https://...
+function leerFuentes() {
+  const crudo = env('AUTO_FUENTES', '');
+  if (!crudo) return FUENTES_POR_DEFECTO;
+  return crudo.split(';').map(s => s.trim()).filter(Boolean).map(s => {
+    const [nombre, url, rss] = s.split('|').map(v => v?.trim());
+    return { nombre, url, rss: rss || undefined };
+  }).filter(f => f.nombre && f.url);
+}
+
+const NAVEGADOR = {
+  'User-Agent': 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0 Safari/537.36',
+  'Accept-Language': 'es-HN,es;q=0.9',
+};
+
+let openai;
+let wpAuth;
+
+// ── Utilidades ─────────────────────────────────────────────────────────────
+const log = (...a) => console.log(new Date().toISOString(), ...a);
+
+function limpiarHtml(s) {
+  return cheerio.load(`<div>${String(s ?? '')}</div>`)('div').text().replace(/\s+/g, ' ').trim();
+}
+
+function esc(s) {
+  return String(s ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+}
+
+function fechaHoy() {
+  return new Date().toLocaleDateString('es-HN', {
+    timeZone: ZONA_HORARIA, weekday: 'long', year: 'numeric', month: 'long', day: 'numeric',
+  });
+}
+
+function horaHonduras() {
+  return Number(new Date().toLocaleString('en-US', { timeZone: ZONA_HORARIA, hour: 'numeric', hour12: false })) % 24;
+}
+
+function dentroDeHorario() {
+  const [ini, fin] = HORARIO.split('-').map(Number);
+  const h = horaHonduras();
+  return ini <= fin ? h >= ini && h <= fin : h >= ini || h <= fin;
+}
+
+// Normaliza un enlace para compararlo (sin query, sin barra final, sin www)
+function normalizarUrl(u) {
+  try {
+    const x = new URL(u);
+    return (x.hostname.replace(/^www\./, '') + x.pathname).replace(/\/+$/, '').toLowerCase();
+  } catch { return String(u || '').toLowerCase(); }
+}
+
+function horasDesde(fecha) {
+  const t = new Date(fecha).getTime();
+  return Number.isFinite(t) ? (Date.now() - t) / 36e5 : null;
+}
+
+async function traer(url, { timeout = 20000, como = 'text' } = {}) {
+  const ctrl = new AbortController();
+  const t = setTimeout(() => ctrl.abort(), timeout);
+  try {
+    const res = await fetch(url, { headers: NAVEGADOR, signal: ctrl.signal, redirect: 'follow' });
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    return como === 'buffer' ? { buffer: Buffer.from(await res.arrayBuffer()), tipo: res.headers.get('content-type') } : await res.text();
+  } finally { clearTimeout(t); }
+}
+
+// ── Fuentes: RSS o portada ────────────────────────────────────────────────
+export function parsearRss(xml, fuente) {
+  const $ = cheerio.load(xml, { xmlMode: true });
+  const items = [];
+  $('item').each((_, el) => {
+    const it = $(el);
+    const titulo = limpiarHtml(it.find('title').first().text());
+    const link = it.find('link').first().text().trim() || it.find('guid').first().text().trim();
+    const fecha = it.find('pubDate').first().text().trim() || null;
+    const imagen = it.find('media\\:content, enclosure').first().attr('url') || null;
+    if (titulo && /^https?:\/\//.test(link)) items.push({ fuente: fuente.nombre, titulo, link, fecha, imagen });
+  });
+  return items;
+}
+
+export function parsearPortada(html, fuente) {
+  const $ = cheerio.load(html);
+  const base = new URL(fuente.url);
+  const vistos = new Set();
+  const items = [];
+  $('a[href]').each((_, el) => {
+    let href = $(el).attr('href');
+    let link;
+    try { link = new URL(href, base).toString(); } catch { return; }
+    const u = new URL(link);
+    if (u.hostname.replace(/^www\./, '') !== base.hostname.replace(/^www\./, '')) return;
+    if (u.pathname.split('/').filter(Boolean).length < 1 || u.pathname.length < 25) return; // secciones/portada
+    if (/\/(tag|tags|categoria|category|autor|author|seccion|page|opinion|columnas|horoscopo|meta)\//i.test(u.pathname)) return;
+    const titulo = ($(el).attr('title') || $(el).text()).replace(/\s+/g, ' ').trim();
+    if (titulo.length < 30 || titulo.length > 220) return;
+    const clave = normalizarUrl(link);
+    if (vistos.has(clave)) return;
+    vistos.add(clave);
+    items.push({ fuente: fuente.nombre, titulo, link, fecha: null, imagen: null });
+  });
+  return items.slice(0, 40);
+}
+
+async function candidatosDeFuente(fuente) {
+  if (fuente.rss) {
+    try {
+      const items = parsearRss(await traer(fuente.rss), fuente)
+        .filter(i => { const h = horasDesde(i.fecha); return h === null || h <= MAX_HORAS; });
+      if (items.length >= 5) return items.slice(0, 25);
+      log(`[${fuente.nombre}] RSS con pocas noticias recientes (${items.length}); también reviso la portada.`);
+      try {
+        const extra = parsearPortada(await traer(fuente.url), fuente);
+        const vistos = new Set(items.map(i => normalizarUrl(i.link)));
+        return [...items, ...extra.filter(i => !vistos.has(normalizarUrl(i.link)))].slice(0, 40);
+      } catch { if (items.length) return items; }
+    } catch (e) {
+      log(`[${fuente.nombre}] RSS falló (${e.message}); reviso la portada.`);
+    }
+  }
+  try {
+    return parsearPortada(await traer(fuente.url), fuente);
+  } catch (e) {
+    log(`[${fuente.nombre}] Portada falló: ${e.message}`);
+    return [];
+  }
+}
+
+// ── Artículo completo ─────────────────────────────────────────────────────
+export function extraerArticulo(html, url) {
+  const $ = cheerio.load(html);
+  const meta = n => $(`meta[property="${n}"]`).attr('content') || $(`meta[name="${n}"]`).attr('content') || null;
+
+  let fecha = meta('article:published_time') || meta('og:published_time') || meta('date') ||
+    $('time[datetime]').first().attr('datetime') || null;
+  if (!fecha) {
+    $('script[type="application/ld+json"]').each((_, el) => {
+      const m = $(el).text().match(/"datePublished"\s*:\s*"([^"]+)"/);
+      if (m && !fecha) fecha = m[1];
+    });
+  }
+
+  $('script, style, noscript, iframe, aside, nav, footer, header, form, figure figcaption, .related, .relacionadas, .share, .social, .ads, .publicidad, .newsletter, .comments').remove();
+  const selectores = ['article .entry-content', '.entry-content', '.td-post-content', '.article-body', '.story-body', '.cuerpo', '.content-body', '[itemprop="articleBody"]', 'article', 'main'];
+  let parrafos = [];
+  for (const sel of selectores) {
+    const ps = $(sel).first().find('p').map((_, p) => $(p).text().replace(/\s+/g, ' ').trim()).get();
+    const buenos = ps.filter(t => t.length > 40);
+    if (buenos.join(' ').length > 400) { parrafos = buenos; break; }
+  }
+  if (!parrafos.length) {
+    parrafos = $('p').map((_, p) => $(p).text().replace(/\s+/g, ' ').trim()).get().filter(t => t.length > 60);
+  }
+  // Quita líneas típicas de cierre/promoción
+  parrafos = parrafos.filter(t => !/(síguenos|suscr[ií]bete|lee también|lea también|te puede interesar|whatsapp|derechos reservados)/i.test(t));
+
+  return {
+    url,
+    titulo: limpiarHtml(meta('og:title') || $('h1').first().text()),
+    descripcion: limpiarHtml(meta('og:description') || meta('description') || ''),
+    imagen: meta('og:image') || meta('twitter:image') || null,
+    fecha,
+    texto: parrafos.join('\n\n').slice(0, 12000),
+  };
+}
+
+// ── Departamentales ────────────────────────────────────────────────────────
+const CATEGORIA_DEPTOS = env('AUTO_CATEGORIA_DEPARTAMENTALES', 'Departamentales');
+const DEPTOS_ZONA = env('AUTO_DEPARTAMENTOS', 'Atlántida,Yoro,Colón').split(',').map(d => d.trim()).filter(Boolean);
+const quitarTildes = t => String(t || '').normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase().trim();
+export function esDeptoZona(nota) {
+  const deptos = DEPTOS_ZONA.map(quitarTildes);
+  if (deptos.includes(quitarTildes(nota.departamento))) return true;
+  // Respaldo: el dateline del primer párrafo ("Ciudad, Departamento: -")
+  const dateline = quitarTildes(String(nota.cuerpo || '').split(':')[0]).slice(0, 80);
+  return deptos.some(d => new RegExp(`(^|[ ,])${d}$`).test(dateline));
+}
+
+// ── WordPress ─────────────────────────────────────────────────────────────
+async function getCategories() {
+  const res = await fetch(`${WP_URL}/wp-json/wp/v2/categories?per_page=100&_fields=id,name`);
+  if (!res.ok) throw new Error(`No se pudieron obtener categorías: ${res.status}`);
+  return (await res.json()).map(c => ({ id: c.id, name: limpiarHtml(c.name) }));
+}
+
+// Últimos posts del sitio: títulos (para no repetir temas) y enlaces de origen ya usados
+async function publicacionesRecientes() {
+  const res = await fetch(`${WP_URL}/wp-json/wp/v2/posts?per_page=50&_fields=id,title,link,date,content`, {
+    headers: { Authorization: wpAuth },
+  });
+  if (!res.ok) throw new Error(`No se pudieron leer los posts recientes: ${res.status}`);
+  const posts = await res.json();
+  const enlaces = new Set();
+  for (const p of posts) {
+    const html = p.content?.rendered || '';
+    for (const m of html.matchAll(/href="([^"]+)"/g)) enlaces.add(normalizarUrl(m[1]));
+    for (const m of html.matchAll(/autonoticias-origen:\s*(\S+)/g)) enlaces.add(normalizarUrl(m[1]));
+  }
+  return {
+    titulos: posts.map(p => limpiarHtml(p.title.rendered)),
+    enlaces,
+  };
+}
+
+async function extraerPalabrasClave(titulo, cuerpo) {
+  const c = await openai.chat.completions.create({
+    model: MODELO_RAPIDO,
+    response_format: { type: 'json_object' },
+    messages: [
+      { role: 'system', content: 'Extrae de 2 a 4 términos de búsqueda cortos que identifiquen el HECHO concreto (personas, instituciones, lugares, tema). Responde SOLO un JSON: {"terminos": ["..."]}.' },
+      { role: 'user', content: `Título: ${titulo}\n\n${cuerpo.slice(0, 3000)}` },
+    ],
+  });
+  const p = JSON.parse(c.choices[0].message.content);
+  return Array.isArray(p.terminos) ? p.terminos.filter(Boolean) : [];
+}
+
+async function buscarPosibleDuplicado(titulo, cuerpo) {
+  const consultas = [titulo, ...(await extraerPalabrasClave(titulo, cuerpo))];
+  const porId = new Map();
+  for (const q of consultas) {
+    try {
+      const res = await fetch(`${WP_URL}/wp-json/wp/v2/posts?search=${encodeURIComponent(q)}&per_page=4&_fields=id,title,link,date`);
+      if (!res.ok) continue;
+      for (const p of await res.json()) if (!porId.has(p.id)) porId.set(p.id, { titulo: limpiarHtml(p.title.rendered), link: p.link });
+    } catch { /* seguimos */ }
+  }
+  const cands = [...porId.values()].slice(0, 10);
+  if (!cands.length) return null;
+  const c = await openai.chat.completions.create({
+    model: MODELO_RAPIDO,
+    response_format: { type: 'json_object' },
+    messages: [
+      { role: 'system', content: 'Te doy una noticia nueva y títulos ya publicados. Responde SOLO un JSON: {"duplicado": true/false, "indice": N|null}: true solo si un título trata del MISMO hecho concreto (mismo suceso, personas y lugar).' },
+      { role: 'user', content: JSON.stringify({ tituloNuevo: titulo, cuerpoNuevo: cuerpo.slice(0, 3000), publicados: cands.map(x => x.titulo) }) },
+    ],
+  });
+  const p = JSON.parse(c.choices[0].message.content);
+  return p.duplicado && cands[p.indice] ? cands[p.indice] : null;
+}
+
+async function subirImagen(url, credito) {
+  const original = await traer(url, { como: 'buffer', timeout: 30000 });
+  if (original.buffer.length < 5000) throw new Error('imagen demasiado pequeña');
+  // Siempre a JPEG: el WordPress no acepta WebP/AVIF y X también lo prefiere
+  const buffer = await sharp(original.buffer).rotate()
+    .resize({ width: 1600, withoutEnlargement: true })
+    .flatten({ background: '#ffffff' })
+    .jpeg({ quality: 85, mozjpeg: true })
+    .toBuffer();
+  const tipo = 'image/jpeg';
+  const ext = 'jpg';
+  const nombre = `auto-${Date.now()}.${ext}`;
+  const form = new FormData();
+  form.append('file', buffer, { filename: nombre, contentType: tipo || `image/${ext}` });
+  const res = await fetch(`${WP_URL}/wp-json/wp/v2/media`, {
+    method: 'POST',
+    headers: { Authorization: wpAuth, 'Content-Disposition': `attachment; filename="${nombre}"`, ...form.getHeaders() },
+    body: form,
+  });
+  if (!res.ok) throw new Error(`subiendo imagen: ${res.status} ${await res.text()}`);
+  const data = await res.json();
+  const extra = { buffer, tipo: (tipo || `image/${ext}`).split(';')[0] };
+  if (!credito) return { id: data.id, url: data.source_url, ...extra };
+  // Pie de foto con crédito
+  await fetch(`${WP_URL}/wp-json/wp/v2/media/${data.id}`, {
+    method: 'POST',
+    headers: { Authorization: wpAuth, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ caption: credito, alt_text: credito }),
+  }).catch(() => {});
+  return { id: data.id, url: data.source_url, ...extra };
+}
+
+async function crearPost({ titulo, descripcion, cuerpoHtml, categoriaIds, mediaId }) {
+  const res = await fetch(`${WP_URL}/wp-json/wp/v2/posts`, {
+    method: 'POST',
+    headers: { Authorization: wpAuth, 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      title: titulo,
+      excerpt: descripcion,
+      content: cuerpoHtml,
+      status: ESTADO,
+      categories: categoriaIds,
+      ...(mediaId ? { featured_media: mediaId } : {}),
+      ...(AUTOR_ID ? { author: AUTOR_ID } : {}),
+    }),
+  });
+  if (!res.ok) throw new Error(`creando post: ${res.status} ${await res.text()}`);
+  return res.json();
+}
+
+// ── IA ────────────────────────────────────────────────────────────────────
+async function elegirNoticias(candidatos, titulosPublicados, cuantas) {
+  const c = await openai.chat.completions.create({
+    model: MODELO_RAPIDO,
+    response_format: { type: 'json_object' },
+    messages: [
+      {
+        role: 'system',
+        content:
+          'Eres el editor de colonaldia.hn, periódico regional de Tocoa, Colón, Honduras. ' +
+          `Hoy es ${fechaHoy()}. De la lista de titulares de otros medios, elige las noticias más valiosas para ` +
+          'publicar ahora, en orden de prioridad. Prioriza: 1) hechos en Colón, Atlántida, Islas de la Bahía, ' +
+          'Gracias a Dios, Yoro u Olancho; 2) noticias nacionales de alto interés (gobierno, economía, precios, ' +
+          'clima y emergencias, seguridad, salud, educación, servicios públicos). ' +
+          'EXCLUYE: columnas de opinión, editoriales, horóscopos, farándula, contenido patrocinado, galerías, ' +
+          'videos sin texto, deportes menores, notas internacionales sin relación con Honduras, notas viejas, ' +
+          'y cualquier tema que ya aparezca en la lista "ya_publicado". No elijas dos titulares sobre el mismo hecho. ' +
+          `Devuelve hasta ${cuantas} índices. Responde SOLO un JSON: {"elegidos": [i, j, ...]}.`,
+      },
+      {
+        role: 'user',
+        content: JSON.stringify({
+          ya_publicado: titulosPublicados.slice(0, 40),
+          candidatos: candidatos.map((x, i) => ({ i, medio: x.fuente, titulo: x.titulo, fecha: x.fecha })),
+        }),
+      },
+    ],
+  });
+  const p = JSON.parse(c.choices[0].message.content);
+  return (Array.isArray(p.elegidos) ? p.elegidos : []).map(Number).filter(i => candidatos[i]);
+}
+
+async function redactar(articulo, fuente, categorias) {
+  const c = await openai.chat.completions.create({
+    model: MODELO_PRINCIPAL,
+    response_format: { type: 'json_object' },
+    messages: [
+      {
+        role: 'system',
+        content:
+          'Eres redactor de colonaldia.hn, periódico regional con sede en Tocoa, Colón, Honduras. ' +
+          `Hoy es ${fechaHoy()}. Te doy una noticia publicada por ${fuente}. Escríbela como nota propia del ` +
+          'periódico, con estas reglas obligatorias:\n' +
+          '- Reescribe TODO con tus propias palabras y tu propia estructura. No copies frases ni párrafos del original. ' +
+          'Las citas textuales de personas se pueden mantener entre comillas, atribuidas a quien las dijo (máximo 2).\n' +
+          '- Usa SOLO los datos del texto original. No inventes nombres, cifras, fechas, lugares ni declaraciones. ' +
+          'No agregues contexto que no esté en el original.\n' +
+          '- Atribuye lo delicado (víctimas, causas, acusaciones): "según la Policía", "informaron las autoridades". ' +
+          'Personas señaladas de delitos: "presunto", "supuesto".\n' +
+          '- Tono afirmativo, claro, sin adornos. Primer párrafo: qué pasó, quién, dónde y cuándo. 3 a 7 párrafos.\n' +
+          '- No menciones al otro medio dentro del texto (el crédito se agrega aparte).\n' +
+          '- Determina el lugar real del hecho a partir del texto. El primer párrafo empieza con un dateline:\n' +
+          '  · Municipio o ciudad concreta: "Municipio, Departamento: -" (ej. "Tocoa, Colón: -", "Tegucigalpa, Francisco Morazán: -").\n' +
+          '  · Si la noticia habla del departamento en general (sin municipio concreto): solo "Departamento: -" ' +
+          '(ej. "Francisco Morazán: -", "Colón: -"). NUNCA repitas el departamento como si fuera ciudad ("Colón, Colón" está MAL).\n' +
+          '  · Hecho nacional: "Honduras: -". Fuera de Honduras: "Ciudad, País: -".\n' +
+          '  · El municipio debe pertenecer a ese departamento según esta lista oficial:\n' + textoParaPrompt() + '\n' +
+          '- Si el texto original está incompleto, es publicidad, opinión o no es una noticia, responde {"apta": false, "motivo": "..."}.\n\n' +
+          'Si es apta, responde SOLO un JSON con: "apta": true, ' +
+          '"titulo" (informativo y concreto, distinto al original, sin comillas), ' +
+          '"subtitulo" (bajada corta que amplía el título), ' +
+          '"descripcion" (1-2 frases para SEO/redes), ' +
+          '"cuerpo" (párrafos separados por doble salto de línea), ' +
+          '"departamento" (departamento de Honduras donde ocurrió el hecho, sin tilde ni acentos opcionales, ej. "Colón", "Atlántida"; "" si es nacional o de otro país), ' +
+          `"categorias" (1 a 3 nombres EXACTOS de esta lista: ${categorias.map(x => x.name).join(', ')}).`,
+      },
+      {
+        role: 'user',
+        content: `TÍTULO ORIGINAL: ${articulo.titulo}\nFECHA: ${articulo.fecha || 'desconocida'}\n\nTEXTO ORIGINAL:\n${articulo.texto}`,
+      },
+    ],
+  });
+  return JSON.parse(c.choices[0].message.content);
+}
+
+async function redactarTuit({ titulo, descripcion }) {
+  const c = await openai.chat.completions.create({
+    model: MODELO_RAPIDO,
+    messages: [
+      { role: 'system', content: 'Escribe un tuit informativo (máximo 260 caracteres) para la cuenta de Más Televisión de Colón sobre esta noticia. Sin enlaces, sin hashtags excesivos (máximo 1), sin emojis de más. Responde solo el texto del tuit.' },
+      { role: 'user', content: `${titulo}\n\n${descripcion}` },
+    ],
+  });
+  return c.choices[0].message.content.trim().replace(/https?:\/\/\S+/g, '').slice(0, 275);
+}
+
+// ── Avisos por Telegram ───────────────────────────────────────────────────
+async function avisar(html) {
+  if (!TELEGRAM_BOT_TOKEN || !ALLOWED_CHAT_ID) return;
+  const chatId = ALLOWED_CHAT_ID.split(',')[0].trim();
+  try {
+    await fetch(`https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/sendMessage`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ chat_id: chatId, text: html.slice(0, 4000), parse_mode: 'HTML', disable_web_page_preview: false }),
+    });
+  } catch (e) { log('No se pudo avisar por Telegram:', e.message); }
+}
+
+// ── Proceso principal ─────────────────────────────────────────────────────
+async function procesarCandidato(cand, categorias, enlacesUsados, { ignorarAntiguedad = false } = {}) {
+  const html = await traer(cand.link);
+  const art = extraerArticulo(html, cand.link);
+
+  if (art.texto.length < 400) return { saltar: 'texto muy corto o detrás de un muro de pago' };
+  const h = horasDesde(art.fecha);
+  if (!ignorarAntiguedad && h !== null && h > MAX_HORAS) return { saltar: `es de hace ${Math.round(h)} horas` };
+  if (enlacesUsados.has(normalizarUrl(art.url))) return { saltar: 'ya publicada (mismo enlace)' };
+
+  const nota = await redactar(art, cand.fuente, categorias);
+  if (!nota.apta) return { saltar: `la IA la descartó: ${nota.motivo || 'no apta'}` };
+
+  const dup = await buscarPosibleDuplicado(nota.titulo, nota.cuerpo);
+  if (dup) return { saltar: `ya existe en el sitio: "${dup.titulo}"` };
+
+  // Corrige el lugar: sin repetir departamento y con el departamento correcto del municipio
+  const fix = corregirDateline(nota.cuerpo);
+  nota.cuerpo = fix.cuerpo;
+  if (fix.departamento) nota.departamento = fix.departamento;
+
+  const nombres = Array.isArray(nota.categorias) ? nota.categorias : [nota.categorias].filter(Boolean);
+  let catIds = nombres.map(n => categorias.find(c => c.name.toLowerCase() === String(n).toLowerCase())?.id).filter(Boolean);
+  if (!catIds.length) catIds = [categorias[0].id];
+
+  // Noticias de los departamentos de la zona → también en "Departamentales"
+  if (esDeptoZona(nota)) {
+    const dep = categorias.find(c => quitarTildes(c.name) === quitarTildes(CATEGORIA_DEPTOS));
+    if (dep && !catIds.includes(dep.id)) catIds.push(dep.id);
+  }
+
+  const credito = `Con información de <a href="${esc(art.url)}" target="_blank" rel="noopener">${esc(cand.fuente)}</a>.`;
+  const parrafos = String(nota.cuerpo).split(/\n{2,}/).map(p => p.trim()).filter(Boolean);
+  const cuerpoHtml =
+    (nota.subtitulo ? `<p><em>${esc(nota.subtitulo)}</em></p>` : '') +
+    parrafos.map(p => `<p>${esc(p)}</p>`).join('') +
+    (MOSTRAR_FUENTE ? `<p><small>${credito}</small></p>` : '') +
+    // Marca interna (no se ve en la página) para no repetir la misma nota
+    `<!-- autonoticias-origen: ${art.url} -->`;
+
+  if (MODO_PRUEBA) {
+    return { prueba: true, nota, fuente: cand.fuente, origen: art.url, imagen: art.imagen || cand.imagen };
+  }
+
+  let mediaId = null;
+  let foto = null;
+  const urlImagen = USAR_IMAGEN ? (art.imagen || cand.imagen) : null;
+  if (urlImagen) {
+    try { foto = await subirImagen(urlImagen, MOSTRAR_FUENTE ? `Foto: ${cand.fuente}` : null); mediaId = foto.id; }
+    catch (e) { log('Imagen no subida:', e.message); }
+  }
+
+  const post = await crearPost({ titulo: nota.titulo, descripcion: nota.descripcion, cuerpoHtml, categoriaIds: catIds, mediaId });
+  enlacesUsados.add(normalizarUrl(art.url));
+
+  let tuit = null;
+  if (PUBLICAR_X && ESTADO === 'publish') {
+    try {
+      const { X_API_KEY, X_API_SECRET, X_ACCESS_TOKEN, X_ACCESS_SECRET } = process.env;
+      if (X_API_KEY && X_API_SECRET && X_ACCESS_TOKEN && X_ACCESS_SECRET) {
+        const x = new TwitterApi({ appKey: X_API_KEY, appSecret: X_API_SECRET, accessToken: X_ACCESS_TOKEN, accessSecret: X_ACCESS_SECRET }).readWrite;
+        tuit = await redactarTuit(nota);
+        let mediaIds;
+        if (foto?.buffer) {
+          try {
+            const tipoX = /png|webp|gif/.test(foto.tipo) ? foto.tipo : 'image/jpeg';
+            mediaIds = [await x.v2.uploadMedia(foto.buffer, { media_type: tipoX })];
+          } catch (e) { log('Foto no subida a X:', e.message); }
+        }
+        await x.v2.tweet({ text: tuit, ...(mediaIds ? { media: { media_ids: mediaIds } } : {}) });
+      }
+    } catch (e) { log('No se pudo publicar en X:', e.message); tuit = null; }
+  }
+
+  return { publicado: true, post, nota, fuente: cand.fuente, tuit };
+}
+
+async function main() {
+  const requeridas = [USAR_GEMINI ? 'GEMINI_API_KEY' : 'OPENAI_API_KEY', 'WP_URL', 'WP_USER', 'WP_APP_PASSWORD', 'TELEGRAM_BOT_TOKEN', 'ALLOWED_CHAT_ID'];
+  const faltan = requeridas.filter(k => !(process.env[k] || '').trim());
+  if (faltan.length) {
+    const parecidas = Object.keys(process.env).filter(k => /OPENAI|GEMINI|WP_|TELEGRAM|ALLOWED/i.test(k));
+    console.error(`Faltan variables: ${faltan.join(', ')}. Nombres que sí existen: ${parecidas.join(', ') || '(ninguno)'}`);
+    if (faltan.some(k => ['OPENAI_API_KEY', 'GEMINI_API_KEY', 'WP_URL', 'WP_USER', 'WP_APP_PASSWORD'].includes(k))) process.exit(1);
+  }
+  openai = USAR_GEMINI
+    ? new OpenAI({ apiKey: process.env.GEMINI_API_KEY, baseURL: 'https://generativelanguage.googleapis.com/v1beta/openai/' })
+    : new OpenAI({ apiKey: OPENAI_API_KEY });
+  log(`IA: ${USAR_GEMINI ? 'Gemini' : 'OpenAI'} (${MODELO_PRINCIPAL} / ${MODELO_RAPIDO})`);
+  wpAuth = 'Basic ' + Buffer.from(`${WP_USER}:${WP_APP_PASSWORD}`).toString('base64');
+
+  if (!FORZAR && !FORZAR_NOTA && !dentroDeHorario()) {
+    log(`Fuera de horario (${HORARIO} hora de Honduras, ahora ${horaHonduras()}h). No publico.`);
+    return;
+  }
+  log(`Inicio. Meta: ${NOTICIAS_POR_CORRIDA} noticia(s). ${MODO_PRUEBA ? 'MODO PRUEBA (no publica).' : ''}`);
+
+  const [categorias, recientes] = await Promise.all([getCategories(), publicacionesRecientes()]);
+
+  const fuentes = leerFuentes();
+  const listas = await Promise.all(fuentes.map(candidatosDeFuente));
+  listas.forEach((l, i) => log(`[${fuentes[i].nombre}] ${l.length} titulares`));
+  const candidatos = listas.flat().filter(c => !recientes.enlaces.has(normalizarUrl(c.link)));
+  if (!candidatos.length) {
+    log('No hay titulares nuevos.');
+    return;
+  }
+
+  // La IA ordena por relevancia; pedimos de más por si algunos se descartan.
+  let orden;
+  const forzada = FORZAR_NOTA.toLowerCase();
+  if (forzada) {
+    const i = candidatos.findIndex(c => c.titulo.toLowerCase().includes(forzada) || c.link.toLowerCase().includes(forzada));
+    if (i === -1) {
+      log(`AUTO_FORZAR_NOTA: no encontré "${FORZAR_NOTA}" entre los titulares (o ya está publicada).`);
+      await avisar(`🧪 No encontré la noticia "${esc(FORZAR_NOTA)}" en las portadas, o ya está publicada en el sitio.`);
+      return;
+    }
+    orden = [i];
+    log('AUTO_FORZAR_NOTA:', candidatos[i].titulo, candidatos[i].link);
+  } else {
+    orden = await elegirNoticias(candidatos, recientes.titulos, NOTICIAS_POR_CORRIDA * 4);
+  }
+  log(`La IA preseleccionó ${orden.length}: ${orden.map(i => candidatos[i].titulo).join(' | ')}`);
+
+  const hechos = [];
+  const saltadas = [];
+  for (const i of orden) {
+    if (hechos.length >= NOTICIAS_POR_CORRIDA) break;
+    const cand = candidatos[i];
+    try {
+      const r = await procesarCandidato(cand, categorias, recientes.enlaces, { ignorarAntiguedad: !!forzada });
+      if (r.saltar) { saltadas.push(`${cand.titulo} — ${r.saltar}`); log('Saltada:', cand.titulo, '→', r.saltar); continue; }
+      hechos.push(r);
+      if (r.prueba) {
+        log('PRUEBA:', r.nota.titulo);
+        await avisar(
+          `🧪 <b>Prueba (no publicada)</b>\n\n<b>${esc(r.nota.titulo)}</b>\n<i>${esc(r.nota.subtitulo || '')}</i>\n\n` +
+          `${esc(String(r.nota.cuerpo).slice(0, 2500))}\n\nOrigen: ${esc(r.fuente)} — ${esc(r.origen)}`,
+        );
+      } else {
+        log('Publicada:', r.post.link);
+        await avisar(
+          `🤖 <b>Publicada automáticamente</b>${ESTADO === 'draft' ? ' (borrador)' : ''}\n\n<b>${esc(r.nota.titulo)}</b>\n` +
+          `${esc(r.post.link)}\n\nFuente: ${esc(r.fuente)}${r.tuit ? '\n🐦 También en X' : ''}`,
+        );
+      }
+    } catch (e) {
+      saltadas.push(`${cand.titulo} — error: ${e.message}`);
+      log('Error con', cand.link, e.message);
+    }
+  }
+
+  log(`Fin. ${hechos.length} ${MODO_PRUEBA ? 'redactada(s) en prueba' : 'publicada(s)'}, ${saltadas.length} saltada(s).`);
+  if (!hechos.length) {
+    await avisar(`🤖 Autonoticias: esta vez no publiqué nada.\n\n${esc(saltadas.slice(0, 6).join('\n'))}`);
+  }
+}
+
+// Solo corre si se ejecuta directamente (permite importar funciones en pruebas)
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+  main().catch(async e => {
+    console.error(e);
+    await avisar(`⚠️ Autonoticias falló: ${esc(e.message)}`);
+    process.exit(1);
+  });
+}
