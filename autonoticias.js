@@ -535,7 +535,7 @@ async function main() {
     if (faltan.some(k => ['OPENAI_API_KEY', 'GEMINI_API_KEY', 'WP_URL', 'WP_USER', 'WP_APP_PASSWORD'].includes(k))) process.exit(1);
   }
   openai = USAR_GEMINI
-    ? new OpenAI({ apiKey: process.env.GEMINI_API_KEY, baseURL: 'https://generativelanguage.googleapis.com/v1beta/openai/' })
+    ? new OpenAI({ apiKey: process.env.GEMINI_API_KEY, baseURL: 'https://generativelanguage.googleapis.com/v1beta/openai/', maxRetries: 4 })
     : new OpenAI({ apiKey: OPENAI_API_KEY });
   log(`IA: ${USAR_GEMINI ? 'Gemini' : 'OpenAI'} (${MODELO_PRINCIPAL} / ${MODELO_RAPIDO})`);
   wpAuth = 'Basic ' + Buffer.from(`${WP_USER}:${WP_APP_PASSWORD}`).toString('base64');
@@ -603,8 +603,10 @@ async function main() {
   }
 
   log(`Fin. ${hechos.length} ${MODO_PRUEBA ? 'redactada(s) en prueba' : 'publicada(s)'}, ${saltadas.length} saltada(s).`);
-  if (!hechos.length) {
-    await avisar(`🤖 Autonoticias: esta vez no publiqué nada.\n\n${esc(saltadas.slice(0, 6).join('\n'))}`);
+  // Solo avisa si no publicó nada por errores (no por falta de noticias nuevas)
+  const errores = saltadas.filter(x => x.includes(' — error: '));
+  if (!hechos.length && errores.length) {
+    await avisar(`⚠️ Autonoticias: no pude publicar por errores.\n\n${esc(errores.slice(0, 6).join('\n'))}`);
   }
 }
 
