@@ -52,11 +52,34 @@ if (!TELEGRAM_BOT_TOKEN || !(OPENAI_API_KEY || USAR_GEMINI) || !WP_URL || !WP_US
 
 const bot = new Telegraf(TELEGRAM_BOT_TOKEN, { handlerTimeout: 10 * 60 * 1000 });
 const openai = USAR_GEMINI
-  ? new OpenAI({ apiKey: GEMINI_API_KEY, baseURL: 'https://generativelanguage.googleapis.com/v1beta/openai/' })
+  ? new OpenAI({ apiKey: GEMINI_API_KEY, baseURL: 'https://generativelanguage.googleapis.com/v1beta/openai/', maxRetries: 4 })
   : new OpenAI({ apiKey: OPENAI_API_KEY });
 
 // ── Gemini (API nativa): búsqueda en Google y transcripción de audio ──────
-async function geminiGenerar({ sistema, partes, conBusqueda = false, modelo = MODELO_PRINCIPAL }) {
+// Si la búsqueda en Google no está en el plan (cuota), no la reintentamos por un rato
+let busquedaGeminiBloqueadaHasta = 0;
+const esperar = ms => new Promise(r => setTimeout(r, ms));
+
+async function geminiGenerar(opciones) {
+  const { conBusqueda = false } = opciones;
+  if (conBusqueda && Date.now() < busquedaGeminiBloqueadaHasta) throw new Error('búsqueda web no disponible en el plan actual');
+  const pausas = [2000, 6000, 15000];
+  for (let intento = 0; ; intento++) {
+    try {
+      return await geminiGenerarUnaVez(opciones);
+    } catch (err) {
+      const cuota = /quota|exceeded/i.test(err.message);
+      if (conBusqueda && cuota) { busquedaGeminiBloqueadaHasta = Date.now() + 60 * 60 * 1000; throw err; }
+      // 503 (saturado), 500 o 429 por ráfaga: esperar y reintentar
+      const temporal = /Gemini (500|502|503|504)|Gemini 429/.test(err.message) && !cuota;
+      if (!temporal || intento >= pausas.length) throw err;
+      console.error(`Gemini ocupado (${err.message.slice(0, 60)}), reintento en ${pausas[intento] / 1000}s`);
+      await esperar(pausas[intento]);
+    }
+  }
+}
+
+async function geminiGenerarUnaVez({ sistema, partes, conBusqueda = false, modelo = MODELO_PRINCIPAL }) {
   const res = await fetch(
     `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(modelo)}:generateContent`,
     {
