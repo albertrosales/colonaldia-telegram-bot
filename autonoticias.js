@@ -603,8 +603,10 @@ async function main() {
   }
 
   log(`Fin. ${hechos.length} ${MODO_PRUEBA ? 'redactada(s) en prueba' : 'publicada(s)'}, ${saltadas.length} saltada(s).`);
-  if (!hechos.length) {
-    await avisar(`🤖 Autonoticias: esta vez no publiqué nada.\n\n${esc(saltadas.slice(0, 6).join('\n'))}`);
+  // Solo avisa si no publicó nada por errores (no por falta de noticias nuevas)
+  const errores = saltadas.filter(x => x.includes(' — error: '));
+  if (!hechos.length && errores.length) {
+    await avisar(`⚠️ Autonoticias: no pude publicar por errores.\n\n${esc(errores.slice(0, 6).join('\n'))}`);
   }
 }
 
