@@ -21,8 +21,15 @@ const {
 
 // Modelo principal: verificación con búsqueda web + redacción + ediciones.
 // Modelo rápido: tareas simples (palabras clave, comparar duplicados).
-const MODELO_PRINCIPAL = process.env.OPENAI_MODEL || 'gpt-5.4';
-const MODELO_RAPIDO = process.env.OPENAI_MODEL_RAPIDO || 'gpt-4o-mini';
+// IA: OpenAI por defecto. Si existe GEMINI_API_KEY, usa Gemini (más barato / plan gratis).
+const GEMINI_API_KEY = (process.env.GEMINI_API_KEY || '').trim();
+const USAR_GEMINI = !!GEMINI_API_KEY;
+const MODELO_PRINCIPAL = USAR_GEMINI
+  ? (process.env.GEMINI_MODEL || 'gemini-3.5-flash-lite')
+  : (process.env.OPENAI_MODEL || 'gpt-5.4');
+const MODELO_RAPIDO = USAR_GEMINI
+  ? (process.env.GEMINI_MODEL_RAPIDO || process.env.GEMINI_MODEL || 'gemini-3.5-flash-lite')
+  : (process.env.OPENAI_MODEL_RAPIDO || 'gpt-4o-mini');
 const MODELO_TRANSCRIPCION = process.env.OPENAI_MODEL_TRANSCRIPCION || 'gpt-4o-transcribe';
 
 // X (Twitter): opcional. Si faltan las credenciales, el bot simplemente no ofrece publicar en X.
@@ -38,13 +45,39 @@ const xClient = (X_API_KEY && X_API_SECRET && X_ACCESS_TOKEN && X_ACCESS_SECRET)
   : null;
 const ZONA_HORARIA = 'America/Tegucigalpa';
 
-if (!TELEGRAM_BOT_TOKEN || !OPENAI_API_KEY || !WP_URL || !WP_USER || !WP_APP_PASSWORD) {
+if (!TELEGRAM_BOT_TOKEN || !(OPENAI_API_KEY || USAR_GEMINI) || !WP_URL || !WP_USER || !WP_APP_PASSWORD) {
   console.error('Faltan variables de entorno. Revisa tu archivo .env');
   process.exit(1);
 }
 
 const bot = new Telegraf(TELEGRAM_BOT_TOKEN, { handlerTimeout: 10 * 60 * 1000 });
-const openai = new OpenAI({ apiKey: OPENAI_API_KEY });
+const openai = USAR_GEMINI
+  ? new OpenAI({ apiKey: GEMINI_API_KEY, baseURL: 'https://generativelanguage.googleapis.com/v1beta/openai/' })
+  : new OpenAI({ apiKey: OPENAI_API_KEY });
+
+// ── Gemini (API nativa): búsqueda en Google y transcripción de audio ──────
+async function geminiGenerar({ sistema, partes, conBusqueda = false, modelo = MODELO_PRINCIPAL }) {
+  const res = await fetch(
+    `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(modelo)}:generateContent`,
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'x-goog-api-key': GEMINI_API_KEY },
+      body: JSON.stringify({
+        ...(sistema ? { systemInstruction: { parts: [{ text: sistema }] } } : {}),
+        contents: [{ role: 'user', parts: partes }],
+        ...(conBusqueda ? { tools: [{ google_search: {} }] } : {}),
+      }),
+    },
+  );
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(`Gemini ${res.status}: ${data?.error?.message || 'error'}`);
+  const cand = data.candidates?.[0] || {};
+  const texto = (cand.content?.parts || []).map(p => p.text || '').join('').trim();
+  const meta = cand.groundingMetadata || {};
+  const citas = (meta.groundingChunks || []).map(c => c.web).filter(w => w?.uri)
+    .map(w => ({ url: w.uri, titulo: w.title || w.uri }));
+  return { texto, citas, busquedas: (meta.webSearchQueries || []).length };
+}
 const wpAuth = 'Basic ' + Buffer.from(`${WP_USER}:${WP_APP_PASSWORD}`).toString('base64');
 
 const drafts = new Map();
@@ -161,6 +194,28 @@ async function verificarNoticia(textoCrudo) {
     `"fecha_del_hecho":"","es_reciente":true,` +
     `"hechos":[{"afirmacion":"","estado":"confirmado|no_confirmado|contradicho","dato_correcto":"","nota":"","fuentes":[""]}],` +
     `"fuente_original":"","alertas":[""],"veredicto":"apto|revisar|no_publicar","resumen":""}`;
+
+  if (USAR_GEMINI) {
+    let r;
+    let sinBusqueda = false;
+    try {
+      r = await geminiGenerar({ sistema: instrucciones, partes: [{ text: `Material crudo recibido:\n\n${textoCrudo}` }], conBusqueda: true });
+    } catch (err) {
+      // El plan gratis de Gemini puede no incluir búsqueda en Google: verificamos solo con el texto
+      console.error('Gemini sin búsqueda web:', err.message);
+      sinBusqueda = true;
+      r = await geminiGenerar({ sistema: instrucciones, partes: [{ text: `Material crudo recibido:\n\n${textoCrudo}` }] });
+    }
+    const v = parsearJson(r.texto || '');
+    const unicas = new Map(r.citas.map(c => [c.url, c]));
+    v.citas = [...unicas.values()];
+    v.busquedas = r.busquedas;
+    if (sinBusqueda) {
+      v.alertas = [...(Array.isArray(v.alertas) ? v.alertas : []),
+        'No se pudo buscar en la web (Gemini sin búsqueda en Google): la verificación se hizo solo con el texto.'];
+    }
+    return v;
+  }
 
   const resp = await openai.responses.create({
     model: MODELO_PRINCIPAL,
@@ -890,6 +945,21 @@ const PISTAS_TRANSCRIPCION =
   'La Ceiba. Instituciones: Policía Nacional, DPI, Ministerio Público, COPECO, alcaldía, regidor, diputado.';
 
 async function transcribirAudio(buffer, nombreArchivo) {
+  if (USAR_GEMINI) {
+    const ext = String(nombreArchivo).split('.').pop().toLowerCase();
+    const mime = { oga: 'audio/ogg', ogg: 'audio/ogg', opus: 'audio/ogg', mp3: 'audio/mp3', m4a: 'audio/aac',
+      aac: 'audio/aac', wav: 'audio/wav', flac: 'audio/flac', mp4: 'video/mp4', mov: 'video/quicktime',
+      webm: 'video/webm' }[ext] || 'audio/ogg';
+    const r = await geminiGenerar({
+      modelo: MODELO_RAPIDO,
+      partes: [
+        { inline_data: { mime_type: mime, data: buffer.toString('base64') } },
+        { text: 'Transcribe textualmente todo lo que se dice en este audio, en español, sin resumir ni comentar. ' +
+          'Responde solo con la transcripción. Contexto (para escribir bien los nombres): ' + PISTAS_TRANSCRIPCION },
+      ],
+    });
+    return r.texto;
+  }
   const intentar = async (model) => openai.audio.transcriptions.create({
     file: await toFile(buffer, nombreArchivo),
     model,
@@ -1351,7 +1421,7 @@ app.get('/', (req, res) => res.send('Bot activo.'));
 
 app.listen(PORT, async () => {
   console.log(`Servidor escuchando en el puerto ${PORT}`);
-  console.log(`Modelo principal: ${MODELO_PRINCIPAL} | Modelo rápido: ${MODELO_RAPIDO}`);
+  console.log(`IA: ${USAR_GEMINI ? 'Gemini' : 'OpenAI'} | Modelo principal: ${MODELO_PRINCIPAL} | Modelo rápido: ${MODELO_RAPIDO}`);
   console.log(xClient
     ? `Publicación en X: activada (${X_INCLUIR_ENLACE ? 'con' : 'sin'} enlace)`
     : 'Publicación en X: desactivada (faltan credenciales X_*)');
