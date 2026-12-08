@@ -228,6 +228,8 @@ export function extraerArticulo(html, url) {
 // ── Departamentales ────────────────────────────────────────────────────────
 const CATEGORIA_DEPTOS = env('AUTO_CATEGORIA_DEPARTAMENTALES', 'Departamentales');
 const CATEGORIA_PORTADA = env('AUTO_CATEGORIA_PORTADA', 'Portada');
+const CATEGORIA_DEPORTES = env('AUTO_CATEGORIA_DEPORTES', 'Deportes');
+const DEPORTES_CADA_HORAS = Number(env('AUTO_DEPORTES_CADA_HORAS', '1'));   // 0 = desactivado
 const DEPTOS_ZONA = env('AUTO_DEPARTAMENTOS', 'Atlántida,Yoro,Colón').split(',').map(d => d.trim()).filter(Boolean);
 const quitarTildes = t => String(t || '').normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase().trim();
 export function esDeptoZona(nota) {
@@ -262,6 +264,13 @@ async function publicacionesRecientes() {
     titulos: posts.map(p => limpiarHtml(p.title.rendered)),
     enlaces,
   };
+}
+
+async function horasDesdeUltimoPost(categoriaId) {
+  const res = await fetch(`${WP_URL}/wp-json/wp/v2/posts?categories=${categoriaId}&per_page=1&_fields=date_gmt`);
+  if (!res.ok) return null;
+  const [p] = await res.json();
+  return p ? horasDesde(p.date_gmt + 'Z') : null;
 }
 
 async function extraerPalabrasClave(titulo, cuerpo) {
@@ -352,23 +361,33 @@ async function crearPost({ titulo, descripcion, cuerpoHtml, categoriaIds, mediaI
 }
 
 // ── IA ────────────────────────────────────────────────────────────────────
-async function elegirNoticias(candidatos, titulosPublicados, cuantas) {
+async function elegirNoticias(candidatos, titulosPublicados, cuantas, { deportes = false } = {}) {
   const c = await openai.chat.completions.create({
     model: MODELO_RAPIDO,
     response_format: { type: 'json_object' },
     messages: [
       {
         role: 'system',
-        content:
+        content: deportes ? (
+          'Eres el editor de DEPORTES de colonaldia.hn, periódico regional de Tocoa, Colón, Honduras. ' +
+          `Hoy es ${fechaHoy()}. De la lista, elige SOLO noticias deportivas, las más atractivas para el público ` +
+          'hondureño, en orden de prioridad: 1) Selección de Honduras y legionarios hondureños; 2) Liga Nacional ' +
+          '(Olimpia, Motagua, Real España, Marathón, Victoria, Platense, Vida, Génesis, Olancho FC, Lobos UPNFM, etc.) ' +
+          'y equipos de la zona norte/Atlántico; 3) fútbol internacional de gran interés (Champions, LaLiga, Premier, ' +
+          'MLS, Mundial, Messi, Real Madrid, Barcelona), NBA, MLB, boxeo. ' +
+          'EXCLUYE opinión, galerías, videos sin texto, apuestas y temas de "ya_publicado". No repitas el mismo hecho. ' +
+          `Devuelve hasta ${cuantas} índices. Responde SOLO un JSON: {"elegidos": [i, j, ...]}.`
+        ) : (
           'Eres el editor de colonaldia.hn, periódico regional de Tocoa, Colón, Honduras. ' +
           `Hoy es ${fechaHoy()}. De la lista de titulares de otros medios, elige las noticias más valiosas para ` +
           'publicar ahora, en orden de prioridad. Prioriza: 1) hechos en Colón, Atlántida, Islas de la Bahía, ' +
           'Gracias a Dios, Yoro u Olancho; 2) noticias nacionales de alto interés (gobierno, economía, precios, ' +
           'clima y emergencias, seguridad, salud, educación, servicios públicos). ' +
           'EXCLUYE: columnas de opinión, editoriales, horóscopos, farándula, contenido patrocinado, galerías, ' +
-          'videos sin texto, deportes menores, notas internacionales sin relación con Honduras, notas viejas, ' +
+          'videos sin texto, deportes (tienen su propia selección), notas internacionales sin relación con Honduras, notas viejas, ' +
           'y cualquier tema que ya aparezca en la lista "ya_publicado". No elijas dos titulares sobre el mismo hecho. ' +
-          `Devuelve hasta ${cuantas} índices. Responde SOLO un JSON: {"elegidos": [i, j, ...]}.`,
+          `Devuelve hasta ${cuantas} índices. Responde SOLO un JSON: {"elegidos": [i, j, ...]}.`
+        ),
       },
       {
         role: 'user',
@@ -456,7 +475,7 @@ async function avisar(html) {
 }
 
 // ── Proceso principal ─────────────────────────────────────────────────────
-async function procesarCandidato(cand, categorias, enlacesUsados, { ignorarAntiguedad = false } = {}) {
+async function procesarCandidato(cand, categorias, enlacesUsados, { ignorarAntiguedad = false, categoriaExtra = null } = {}) {
   const html = await traer(cand.link);
   const art = extraerArticulo(html, cand.link);
 
@@ -485,6 +504,8 @@ async function procesarCandidato(cand, categorias, enlacesUsados, { ignorarAntig
   if (portadaCat) catIds = catIds.filter(id => id !== portadaCat.id);
   if (portadaCat && (nota.portada === true || nota.portada === 'true')) catIds.push(portadaCat.id);
   if (!catIds.length) catIds = [categorias[0].id];
+
+  if (categoriaExtra && !catIds.includes(categoriaExtra)) catIds.push(categoriaExtra);
 
   // Noticias de los departamentos de la zona → también en "Departamentales"
   if (esDeptoZona(nota)) {
@@ -588,13 +609,16 @@ async function main() {
 
   const hechos = [];
   const saltadas = [];
+  const procesarLista = async (orden, limite, extra = {}) => {
+  let hechosAqui = 0;
   for (const i of orden) {
-    if (hechos.length >= NOTICIAS_POR_CORRIDA) break;
+    if (hechosAqui >= limite) break;
     const cand = candidatos[i];
     try {
-      const r = await procesarCandidato(cand, categorias, recientes.enlaces, { ignorarAntiguedad: !!forzada });
+      const r = await procesarCandidato(cand, categorias, recientes.enlaces, { ignorarAntiguedad: !!forzada, ...extra });
       if (r.saltar) { saltadas.push(`${cand.titulo} — ${r.saltar}`); log('Saltada:', cand.titulo, '→', r.saltar); continue; }
       hechos.push(r);
+      hechosAqui++;
       if (r.prueba) {
         log('PRUEBA:', r.nota.titulo);
         await avisar(
@@ -612,6 +636,26 @@ async function main() {
       saltadas.push(`${cand.titulo} — error: ${e.message}`);
       log('Error con', cand.link, e.message);
     }
+  }
+  };
+
+  await procesarLista(orden, NOTICIAS_POR_CORRIDA);
+
+  // ── Deportes: una nota deportiva si hace rato que no se publica ninguna ──
+  if (!forzada && DEPORTES_CADA_HORAS > 0) {
+    try {
+      const catDep = categorias.find(c => quitarTildes(c.name) === quitarTildes(CATEGORIA_DEPORTES));
+      const horas = catDep ? await horasDesdeUltimoPost(catDep.id) : 0;
+      if (!catDep) log(`No existe la categoría "${CATEGORIA_DEPORTES}"; omito deportes.`);
+      else if (horas !== null && horas < DEPORTES_CADA_HORAS) log(`Deportes: última nota hace ${horas.toFixed(1)} h; espero.`);
+      else {
+        const usados = new Set(hechos.map(h => h.origen || h.post?.link));
+        const ordenDep = (await elegirNoticias(candidatos, recientes.titulos, 4, { deportes: true }))
+          .filter(i => !usados.has(candidatos[i].link));
+        log(`Deportes preseleccionados: ${ordenDep.map(i => candidatos[i].titulo).join(' | ')}`);
+        await procesarLista(ordenDep, 1, { categoriaExtra: catDep.id });
+      }
+    } catch (e) { log('Deportes: error', e.message); }
   }
 
   log(`Fin. ${hechos.length} ${MODO_PRUEBA ? 'redactada(s) en prueba' : 'publicada(s)'}, ${saltadas.length} saltada(s).`);
