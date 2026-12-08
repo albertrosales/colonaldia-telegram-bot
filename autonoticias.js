@@ -227,6 +227,7 @@ export function extraerArticulo(html, url) {
 
 // ── Departamentales ────────────────────────────────────────────────────────
 const CATEGORIA_DEPTOS = env('AUTO_CATEGORIA_DEPARTAMENTALES', 'Departamentales');
+const CATEGORIA_PORTADA = env('AUTO_CATEGORIA_PORTADA', 'Portada');
 const DEPTOS_ZONA = env('AUTO_DEPARTAMENTOS', 'Atlántida,Yoro,Colón').split(',').map(d => d.trim()).filter(Boolean);
 const quitarTildes = t => String(t || '').normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase().trim();
 export function esDeptoZona(nota) {
@@ -414,7 +415,12 @@ async function redactar(articulo, fuente, categorias) {
           '"descripcion" (1-2 frases para SEO/redes), ' +
           '"cuerpo" (párrafos separados por doble salto de línea), ' +
           '"departamento" (departamento de Honduras donde ocurrió el hecho, sin tilde ni acentos opcionales, ej. "Colón", "Atlántida"; "" si es nacional o de otro país), ' +
-          `"categorias" (1 a 3 nombres EXACTOS de esta lista: ${categorias.map(x => x.name).join(', ')}).`,
+          '"portada" (true SOLO si es una noticia muy relevante que merece estar en la portada del periódico: ' +
+          'hechos graves o de alto impacto en Colón, Atlántida o Yoro; emergencias, desastres o alertas; muertes ' +
+          'violentas o capturas importantes en la zona; decisiones del gobierno, precios, combustibles, salarios o ' +
+          'servicios que afectan a mucha gente; noticias nacionales de primer nivel. false para notas menores, ' +
+          'deportes rutinarios, farándula, internacionales sin impacto en Honduras o temas de poco interés), ' +
+          `"categorias" (1 a 3 nombres EXACTOS de esta lista: ${categorias.filter(x => quitarTildes(x.name) !== quitarTildes(CATEGORIA_PORTADA)).map(x => x.name).join(', ')}).`,
       },
       {
         role: 'user',
@@ -472,6 +478,12 @@ async function procesarCandidato(cand, categorias, enlacesUsados, { ignorarAntig
 
   const nombres = Array.isArray(nota.categorias) ? nota.categorias : [nota.categorias].filter(Boolean);
   let catIds = nombres.map(n => categorias.find(c => c.name.toLowerCase() === String(n).toLowerCase())?.id).filter(Boolean);
+  if (!catIds.length) catIds = [categorias[0].id];
+
+  // La IA no elige "Portada" por su cuenta: solo entra si la marcó como relevante
+  const portadaCat = categorias.find(c => quitarTildes(c.name) === quitarTildes(CATEGORIA_PORTADA));
+  if (portadaCat) catIds = catIds.filter(id => id !== portadaCat.id);
+  if (portadaCat && (nota.portada === true || nota.portada === 'true')) catIds.push(portadaCat.id);
   if (!catIds.length) catIds = [categorias[0].id];
 
   // Noticias de los departamentos de la zona → también en "Departamentales"
@@ -593,7 +605,7 @@ async function main() {
         log('Publicada:', r.post.link);
         await avisar(
           `🤖 <b>Publicada automáticamente</b>${ESTADO === 'draft' ? ' (borrador)' : ''}\n\n<b>${esc(r.nota.titulo)}</b>\n` +
-          `${esc(r.post.link)}\n\nFuente: ${esc(r.fuente)}${r.tuit ? '\n🐦 También en X' : ''}`,
+          `${esc(r.post.link)}\n\nFuente: ${esc(r.fuente)}${r.nota.portada === true || r.nota.portada === 'true' ? '\n⭐ En Portada' : ''}${r.tuit ? '\n🐦 También en X' : ''}`,
         );
       }
     } catch (e) {
