@@ -115,13 +115,32 @@ function horasDesde(fecha) {
   return Number.isFinite(t) ? (Date.now() - t) / 36e5 : null;
 }
 
+// Respeta la codificación del sitio (algunos usan ISO-8859-1 y se perdían ñ y tildes)
+function decodificar(buffer, contentType) {
+  let charset = (/charset=["']?([\w-]+)/i.exec(contentType || '') || [])[1];
+  if (!charset) {
+    const cabecera = buffer.subarray(0, 4096).toString('latin1');
+    charset = (/<meta[^>]+charset=["']?([\w-]+)/i.exec(cabecera) || /encoding=["']([\w-]+)/i.exec(cabecera) || [])[1];
+  }
+  charset = (charset || 'utf-8').toLowerCase();
+  if (charset === 'iso-8859-1' || charset === 'latin1') charset = 'windows-1252';
+  try {
+    const texto = new TextDecoder(charset).decode(buffer);
+    // Si dice UTF-8 pero trae caracteres inválidos, probamos Windows-1252
+    if (charset === 'utf-8' && (texto.match(/\uFFFD/g) || []).length > 3) return new TextDecoder('windows-1252').decode(buffer);
+    return texto;
+  } catch { return buffer.toString('utf8'); }
+}
+
 async function traer(url, { timeout = 20000, como = 'text' } = {}) {
   const ctrl = new AbortController();
   const t = setTimeout(() => ctrl.abort(), timeout);
   try {
     const res = await fetch(url, { headers: NAVEGADOR, signal: ctrl.signal, redirect: 'follow' });
     if (!res.ok) throw new Error(`HTTP ${res.status}`);
-    return como === 'buffer' ? { buffer: Buffer.from(await res.arrayBuffer()), tipo: res.headers.get('content-type') } : await res.text();
+    const buffer = Buffer.from(await res.arrayBuffer());
+    if (como === 'buffer') return { buffer, tipo: res.headers.get('content-type') };
+    return decodificar(buffer, res.headers.get('content-type'));
   } finally { clearTimeout(t); }
 }
 
@@ -264,6 +283,33 @@ async function publicacionesRecientes() {
     titulos: posts.map(p => limpiarHtml(p.title.rendered)),
     enlaces,
   };
+}
+
+// Quita otras categorías (Internacionales, Nacionales, etc.) a las notas deportivas del robot
+async function limpiarDeportes(categorias) {
+  const dep = categorias.find(c => quitarTildes(c.name) === quitarTildes(CATEGORIA_DEPORTES));
+  const por = categorias.find(c => quitarTildes(c.name) === quitarTildes(CATEGORIA_PORTADA));
+  if (!dep) return;
+  let arreglados = 0;
+  for (let pagina = 1; pagina <= 5; pagina++) {
+    const res = await fetch(`${WP_URL}/wp-json/wp/v2/posts?categories=${dep.id}&per_page=100&page=${pagina}&context=edit&_fields=id,categories,content`, { headers: { Authorization: wpAuth } });
+    if (!res.ok) break;
+    const posts = await res.json();
+    if (!posts.length) break;
+    for (const p of posts) {
+      if (!String(p.content?.raw || '').includes('autonoticias-origen')) continue;   // solo notas del robot
+      const nuevas = p.categories.filter(id => id === dep.id || id === por?.id);
+      if (nuevas.length === p.categories.length) continue;
+      const u = await fetch(`${WP_URL}/wp-json/wp/v2/posts/${p.id}`, {
+        method: 'POST', headers: { Authorization: wpAuth, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ categories: nuevas }),
+      });
+      if (u.ok) arreglados++;
+    }
+    if (posts.length < 100) break;
+  }
+  log(`Limpieza deportes: ${arreglados} nota(s) dejadas solo en Deportes.`);
+  if (arreglados) await avisar(`🧹 Quité Internacionales/Nacionales a ${arreglados} nota(s) de deportes. Ahora están solo en Deportes.`);
 }
 
 async function horasDesdeUltimoPost(categoriaId) {
@@ -439,6 +485,7 @@ async function redactar(articulo, fuente, categorias) {
           'violentas o capturas importantes en la zona; decisiones del gobierno, precios, combustibles, salarios o ' +
           'servicios que afectan a mucha gente; noticias nacionales de primer nivel. false para notas menores, ' +
           'deportes rutinarios, farándula, internacionales sin impacto en Honduras o temas de poco interés), ' +
+          '(Si la noticia es de deportes, su única categoría es "Deportes", aunque sea de otro país.) ' +
           `"categorias" (1 a 3 nombres EXACTOS de esta lista: ${categorias.filter(x => quitarTildes(x.name) !== quitarTildes(CATEGORIA_PORTADA)).map(x => x.name).join(', ')}).`,
       },
       {
@@ -507,8 +554,13 @@ async function procesarCandidato(cand, categorias, enlacesUsados, { ignorarAntig
 
   if (categoriaExtra && !catIds.includes(categoriaExtra)) catIds.push(categoriaExtra);
 
+  // Las notas deportivas van SOLO en Deportes (y Portada si aplica), nunca en Internacionales/Nacionales
+  const catDeportes = categorias.find(c => quitarTildes(c.name) === quitarTildes(CATEGORIA_DEPORTES));
+  const esDeporte = catDeportes && catIds.includes(catDeportes.id);
+  if (esDeporte) catIds = catIds.filter(id => id === catDeportes.id || id === portadaCat?.id);
+
   // Noticias de los departamentos de la zona → también en "Departamentales"
-  if (esDeptoZona(nota)) {
+  if (!esDeporte && esDeptoZona(nota)) {
     const dep = categorias.find(c => quitarTildes(c.name) === quitarTildes(CATEGORIA_DEPTOS));
     if (dep && !catIds.includes(dep.id)) catIds.push(dep.id);
   }
@@ -580,6 +632,8 @@ async function main() {
   log(`Inicio. Meta: ${NOTICIAS_POR_CORRIDA} noticia(s). ${MODO_PRUEBA ? 'MODO PRUEBA (no publica).' : ''}`);
 
   const [categorias, recientes] = await Promise.all([getCategories(), publicacionesRecientes()]);
+
+  if (esSi(env('AUTO_LIMPIAR_DEPORTES', 'no'))) await limpiarDeportes(categorias);
 
   const fuentes = leerFuentes();
   const listas = await Promise.all(fuentes.map(candidatosDeFuente));
