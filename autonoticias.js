@@ -312,6 +312,13 @@ async function limpiarDeportes(categorias) {
   if (arreglados) await avisar(`🧹 Quité Internacionales/Nacionales a ${arreglados} nota(s) de deportes. Ahora están solo en Deportes.`);
 }
 
+// Errores pasajeros de la IA (saturación, cortes): no vale la pena avisar, la próxima corrida reintenta
+function esErrorTemporal(e) {
+  // Falta de saldo o cuota agotada NO es pasajero: hay que avisar
+  if (/credit|quota|billing|exceeded/i.test(`${e?.message}`)) return false;
+  return /\b(429|500|502|503|504)\b|high demand|overloaded|UNAVAILABLE|timeout|ECONNRESET/i.test(`${e?.status} ${e?.message}`);
+}
+
 async function horasDesdeUltimoPost(categoriaId) {
   const res = await fetch(`${WP_URL}/wp-json/wp/v2/posts?categories=${categoriaId}&per_page=1&_fields=date_gmt`);
   if (!res.ok) return null;
@@ -623,6 +630,27 @@ async function main() {
     ? new OpenAI({ apiKey: process.env.GEMINI_API_KEY, baseURL: 'https://generativelanguage.googleapis.com/v1beta/openai/', maxRetries: 4 })
     : new OpenAI({ apiKey: OPENAI_API_KEY });
   log(`IA: ${USAR_GEMINI ? 'Gemini' : 'OpenAI'} (${MODELO_PRINCIPAL} / ${MODELO_RAPIDO})`);
+
+  // Si un modelo de Gemini está saturado (503) o no existe, probamos con otros modelos
+  if (USAR_GEMINI) {
+    const respaldo = env('GEMINI_MODELOS_RESPALDO', 'gemini-3.5-flash,gemini-flash-latest,gemini-flash-lite-latest')
+      .split(',').map(m => m.trim()).filter(Boolean);
+    const original = openai.chat.completions.create.bind(openai.chat.completions);
+    openai.chat.completions.create = async (params, opts) => {
+      const modelos = [params.model, ...respaldo.filter(m => m !== params.model)];
+      let ultimo;
+      for (const modelo of modelos) {
+        try {
+          return await original({ ...params, model: modelo }, opts);
+        } catch (e) {
+          ultimo = e;
+          if (!esErrorTemporal(e) && !/404|not.?found|no longer available/i.test(`${e.status} ${e.message}`)) throw e;
+          log(`Modelo ${modelo} no disponible (${String(e.message).slice(0, 70)}); pruebo otro.`);
+        }
+      }
+      throw ultimo;
+    };
+  }
   wpAuth = 'Basic ' + Buffer.from(`${WP_USER}:${WP_APP_PASSWORD}`).toString('base64');
 
   if (!FORZAR && !FORZAR_NOTA && !dentroDeHorario()) {
@@ -714,7 +742,7 @@ async function main() {
 
   log(`Fin. ${hechos.length} ${MODO_PRUEBA ? 'redactada(s) en prueba' : 'publicada(s)'}, ${saltadas.length} saltada(s).`);
   // Solo avisa si no publicó nada por errores (no por falta de noticias nuevas)
-  const errores = saltadas.filter(x => x.includes(' — error: '));
+  const errores = saltadas.filter(x => x.includes(' — error: ') && !esErrorTemporal({ message: x }));
   if (!hechos.length && errores.length) {
     await avisar(`⚠️ Autonoticias: no pude publicar por errores.\n\n${esc(errores.slice(0, 6).join('\n'))}`);
   }
@@ -724,7 +752,7 @@ async function main() {
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
   main().catch(async e => {
     console.error(e);
-    await avisar(`⚠️ Autonoticias falló: ${esc(e.message)}`);
+    if (!esErrorTemporal(e)) await avisar(`⚠️ Autonoticias falló: ${esc(e.message)}`);
     process.exit(1);
   });
 }
