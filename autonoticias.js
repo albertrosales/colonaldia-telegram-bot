@@ -16,6 +16,7 @@ import fetch from 'node-fetch';
 import FormData from 'form-data';
 import * as cheerio from 'cheerio';
 import sharp from 'sharp';
+import { crearPortada } from './portada.js';
 import { TwitterApi } from 'twitter-api-v2';
 import { pathToFileURL } from 'node:url';
 import { corregirDateline, buscarDepartamento, departamentosDeMunicipio, textoParaPrompt, norm } from './departamentos.js';
@@ -51,7 +52,6 @@ const FORZAR = esSi(env('AUTO_IGNORAR_HORARIO', 'no'));
 // Prueba manual: publica el titular que contenga este texto (o esta URL), aunque sea viejo
 const FORZAR_NOTA = env('AUTO_FORZAR_NOTA', '');
 const REVISAR_MARCA = esSi(env('AUTO_REVISAR_MARCA_AGUA', 'si'));
-const IMAGEN_RESPALDO_ID = Number(env('AUTO_IMAGEN_RESPALDO_ID', '0')) || null;   // id en Medios de WordPress
 const MOSTRAR_FUENTE = esSi(env('AUTO_MOSTRAR_FUENTE', 'si'));     // crédito visible (texto y pie de foto)
 
 const FUENTES_POR_DEFECTO = [
@@ -436,10 +436,13 @@ async function recortarMarca(buffer, zona) {
 }
 
 // Prueba las fotos disponibles y devuelve la primera sin marca de agua de otro medio
+let primeraConMarca = null;   // se usa desenfocada de fondo en la portada de respaldo
 async function elegirImagenLimpia(urls) {
+  primeraConMarca = null;
   for (const url of urls.slice(0, 6)) {
     let buffer;
     try { buffer = await prepararImagen(url); } catch (e) { log('Foto descartada:', e.message); continue; }
+    primeraConMarca ??= buffer;
     if (!REVISAR_MARCA) return buffer;
     try {
       const r = await revisarMarcaDeAgua(buffer);
@@ -676,12 +679,21 @@ async function procesarCandidato(cand, categorias, enlacesUsados, { ignorarAntig
   if (USAR_IMAGEN) {
     const urls = [...new Set([...(art.imagenes || []), art.imagen, cand.imagen].filter(Boolean))];
     try {
-      const limpia = await elegirImagenLimpia(urls);
-      if (limpia) { foto = await subirImagen(limpia, MOSTRAR_FUENTE ? `Foto: ${cand.fuente}` : null); mediaId = foto.id; }
-      else if (IMAGEN_RESPALDO_ID) { mediaId = IMAGEN_RESPALDO_ID; log('Sin foto limpia: uso la imagen de respaldo.'); }
-      else log('Sin foto limpia: publico sin imagen.');
+      let imagen = await elegirImagenLimpia(urls);
+      let credito = MOSTRAR_FUENTE ? `Foto: ${cand.fuente}` : null;
+      if (!imagen) {
+        // La foto es obligatoria: portada con la marca de Colón al Día y el titular
+        const nombreCat = categorias.find(c => catIds[0] === c.id)?.name || '';
+        imagen = await crearPortada(nota.titulo, nombreCat, primeraConMarca);
+        credito = null;
+        log('Sin foto limpia: uso portada de Colón al Día con el titular.');
+      }
+      foto = await subirImagen(imagen, credito);
+      mediaId = foto.id;
     } catch (e) { log('Imagen no subida:', e.message); }
   }
+  // Sin foto no se publica: es obligatoria
+  if (USAR_IMAGEN && !mediaId) return { saltar: 'no se pudo subir ninguna imagen' };
 
   const post = await crearPost({ titulo: nota.titulo, descripcion: nota.descripcion, cuerpoHtml, categoriaIds: catIds, mediaId });
   enlacesUsados.add(normalizarUrl(art.url));
