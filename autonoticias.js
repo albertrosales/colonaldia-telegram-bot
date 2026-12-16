@@ -16,7 +16,6 @@ import fetch from 'node-fetch';
 import FormData from 'form-data';
 import * as cheerio from 'cheerio';
 import sharp from 'sharp';
-import { crearPortada } from './portada.js';
 import { TwitterApi } from 'twitter-api-v2';
 import { pathToFileURL } from 'node:url';
 import { corregirDateline, buscarDepartamento, departamentosDeMunicipio, textoParaPrompt, norm } from './departamentos.js';
@@ -436,7 +435,7 @@ async function recortarMarca(buffer, zona) {
 }
 
 // Prueba las fotos disponibles y devuelve la primera sin marca de agua de otro medio
-let primeraConMarca = null;   // se usa desenfocada de fondo en la portada de respaldo
+let primeraConMarca = null;   // foto original: se usa si todas tienen marca de agua
 async function elegirImagenLimpia(urls) {
   primeraConMarca = null;
   for (const url of urls.slice(0, 6)) {
@@ -681,13 +680,12 @@ async function procesarCandidato(cand, categorias, enlacesUsados, { ignorarAntig
     try {
       let imagen = await elegirImagenLimpia(urls);
       let credito = MOSTRAR_FUENTE ? `Foto: ${cand.fuente}` : null;
-      if (!imagen) {
-        // La foto es obligatoria: portada con la marca de Colón al Día y el titular
-        const nombreCat = categorias.find(c => catIds[0] === c.id)?.name || '';
-        imagen = await crearPortada(nota.titulo, nombreCat, primeraConMarca);
-        credito = null;
-        log('Sin foto limpia: uso portada de Colón al Día con el titular.');
+      if (!imagen && primeraConMarca) {
+        // La foto es obligatoria: si todas tienen marca de agua, se usa la original
+        imagen = primeraConMarca;
+        log('Sin foto limpia: uso la foto original (con marca de agua).');
       }
+      if (!imagen) throw new Error('ninguna foto se pudo descargar');
       foto = await subirImagen(imagen, credito);
       mediaId = foto.id;
     } catch (e) { log('Imagen no subida:', e.message); }
