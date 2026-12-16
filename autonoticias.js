@@ -50,6 +50,8 @@ const MODO_PRUEBA = esSi(env('AUTO_MODO_PRUEBA', 'no'));
 const FORZAR = esSi(env('AUTO_IGNORAR_HORARIO', 'no'));
 // Prueba manual: publica el titular que contenga este texto (o esta URL), aunque sea viejo
 const FORZAR_NOTA = env('AUTO_FORZAR_NOTA', '');
+const REVISAR_MARCA = esSi(env('AUTO_REVISAR_MARCA_AGUA', 'si'));
+const IMAGEN_RESPALDO_ID = Number(env('AUTO_IMAGEN_RESPALDO_ID', '0')) || null;   // id en Medios de WordPress
 const MOSTRAR_FUENTE = esSi(env('AUTO_MOSTRAR_FUENTE', 'si'));     // crédito visible (texto y pie de foto)
 
 const FUENTES_POR_DEFECTO = [
@@ -231,6 +233,25 @@ export function extraerArticulo(html, url) {
   if (!parrafos.length) {
     parrafos = $('p').map((_, p) => $(p).text().replace(/\s+/g, ' ').trim()).get().filter(t => t.length > 60);
   }
+  // Otras fotos del cuerpo de la nota (respaldo si la principal tiene marca de agua)
+  const imagenes = [];
+  const agregar = src => {
+    if (!src) return;
+    try { src = new URL(src.trim(), url).toString(); } catch { return; }
+    if (/\.svg|\.gif|logo|avatar|icon|sprite|placeholder|pixel|banner|publicidad|ads?\//i.test(src)) return;
+    if (!imagenes.includes(src)) imagenes.push(src);
+  };
+  agregar(meta('og:image')); agregar(meta('twitter:image'));
+  const cuerpo = $(selectores.join(',')).first();
+  (cuerpo.length ? cuerpo : $('body')).find('img').each((_, img) => {
+    const el = $(img);
+    const set = el.attr('data-srcset') || el.attr('srcset');
+    const mayor = set ? set.split(',').map(x => x.trim().split(/\s+/)[0]).pop() : null;
+    const w = Number(el.attr('width') || 0);
+    if (w && w < 300) return;
+    agregar(mayor || el.attr('data-src') || el.attr('data-lazy-src') || el.attr('src'));
+  });
+
   // Quita líneas típicas de cierre/promoción
   parrafos = parrafos.filter(t => !/(síguenos|suscr[ií]bete|lee también|lea también|te puede interesar|whatsapp|derechos reservados)/i.test(t));
 
@@ -239,6 +260,7 @@ export function extraerArticulo(html, url) {
     titulo: limpiarHtml(meta('og:title') || $('h1').first().text()),
     descripcion: limpiarHtml(meta('og:description') || meta('description') || ''),
     imagen: meta('og:image') || meta('twitter:image') || null,
+    imagenes: imagenes.slice(0, 8),
     fecha,
     texto: parrafos.join('\n\n').slice(0, 12000),
   };
@@ -363,15 +385,79 @@ async function buscarPosibleDuplicado(titulo, cuerpo) {
   return p.duplicado && cands[p.indice] ? cands[p.indice] : null;
 }
 
-async function subirImagen(url, credito) {
+// Descarga una foto y la pasa a JPEG (WordPress no acepta WebP/AVIF y X también lo prefiere)
+async function prepararImagen(url) {
   const original = await traer(url, { como: 'buffer', timeout: 30000 });
   if (original.buffer.length < 5000) throw new Error('imagen demasiado pequeña');
-  // Siempre a JPEG: el WordPress no acepta WebP/AVIF y X también lo prefiere
-  const buffer = await sharp(original.buffer).rotate()
-    .resize({ width: 1600, withoutEnlargement: true })
+  const img = sharp(original.buffer).rotate();
+  const { width = 0, height = 0 } = await img.metadata();
+  if (width && width < 400) throw new Error('imagen demasiado pequeña');
+  if (width && height && (width / height > 3 || height / width > 2)) throw new Error('proporción rara (banner)');
+  return img.resize({ width: 1600, withoutEnlargement: true })
     .flatten({ background: '#ffffff' })
     .jpeg({ quality: 85, mozjpeg: true })
     .toBuffer();
+}
+
+// La IA mira la foto: ¿tiene logo o marca de agua de otro medio? ¿dónde?
+async function revisarMarcaDeAgua(buffer) {
+  const mini = await sharp(buffer).resize({ width: 768, withoutEnlargement: true }).jpeg({ quality: 80 }).toBuffer();
+  const c = await openai.chat.completions.create({
+    model: MODELO_RAPIDO,
+    response_format: { type: 'json_object' },
+    messages: [{
+      role: 'user',
+      content: [
+        { type: 'text', text:
+          'Revisa esta foto de una noticia. ¿Tiene marca de agua, logo, nombre o sello de un medio de comunicación, ' +
+          'canal de TV, periódico, página de redes sociales o agencia (ej. "El Heraldo", "HCH", "TN5", "Hondudiario", ' +
+          'un @usuario, una URL)? También cuenta un cintillo/rótulo de TV con el logo del canal. NO cuentan: logos ' +
+          'que son parte de la escena (camisetas, rótulos de tiendas, uniformes, vehículos oficiales, escudos de ' +
+          'equipos, banderas). Responde SOLO un JSON: {"marca": true|false, "medio": "", ' +
+          '"zona": "arriba-izquierda|arriba-derecha|abajo-izquierda|abajo-derecha|arriba|abajo|centro|toda"}' },
+        { type: 'image_url', image_url: { url: `data:image/jpeg;base64,${mini.toString('base64')}` } },
+      ],
+    }],
+  });
+  return JSON.parse(c.choices[0].message.content);
+}
+
+// Si la marca está en una orilla o esquina, se recorta esa franja
+async function recortarMarca(buffer, zona) {
+  const { width, height } = await sharp(buffer).metadata();
+  const fx = Math.round(width * 0.2), fy = Math.round(height * 0.2);
+  let left = 0, top = 0, w = width, h = height;
+  if (/arriba/.test(zona)) { top = fy; h -= fy; }
+  if (/abajo/.test(zona)) { h -= fy; }
+  if (/izquierda/.test(zona)) { left = fx; w -= fx; }
+  if (/derecha/.test(zona)) { w -= fx; }
+  if (w === width && h === height) return null;   // centro o toda: no se puede recortar
+  return sharp(buffer).extract({ left, top, width: w, height: h }).jpeg({ quality: 85 }).toBuffer();
+}
+
+// Prueba las fotos disponibles y devuelve la primera sin marca de agua de otro medio
+async function elegirImagenLimpia(urls) {
+  for (const url of urls.slice(0, 6)) {
+    let buffer;
+    try { buffer = await prepararImagen(url); } catch (e) { log('Foto descartada:', e.message); continue; }
+    if (!REVISAR_MARCA) return buffer;
+    try {
+      const r = await revisarMarcaDeAgua(buffer);
+      if (!r.marca) return buffer;
+      log(`Foto con marca de agua${r.medio ? ` (${r.medio})` : ''} en ${r.zona}; busco otra.`);
+      const recortada = await recortarMarca(buffer, r.zona || '');
+      if (recortada) {
+        const r2 = await revisarMarcaDeAgua(recortada);
+        if (!r2.marca) { log('Marca de agua eliminada recortando la orilla.'); return recortada; }
+      }
+    } catch (e) {
+      log('No pude revisar la foto:', e.message);   // si la IA falla, mejor no arriesgar
+    }
+  }
+  return null;
+}
+
+async function subirImagen(buffer, credito) {
   const tipo = 'image/jpeg';
   const ext = 'jpg';
   const nombre = `auto-${Date.now()}.${ext}`;
@@ -587,10 +673,14 @@ async function procesarCandidato(cand, categorias, enlacesUsados, { ignorarAntig
 
   let mediaId = null;
   let foto = null;
-  const urlImagen = USAR_IMAGEN ? (art.imagen || cand.imagen) : null;
-  if (urlImagen) {
-    try { foto = await subirImagen(urlImagen, MOSTRAR_FUENTE ? `Foto: ${cand.fuente}` : null); mediaId = foto.id; }
-    catch (e) { log('Imagen no subida:', e.message); }
+  if (USAR_IMAGEN) {
+    const urls = [...new Set([...(art.imagenes || []), art.imagen, cand.imagen].filter(Boolean))];
+    try {
+      const limpia = await elegirImagenLimpia(urls);
+      if (limpia) { foto = await subirImagen(limpia, MOSTRAR_FUENTE ? `Foto: ${cand.fuente}` : null); mediaId = foto.id; }
+      else if (IMAGEN_RESPALDO_ID) { mediaId = IMAGEN_RESPALDO_ID; log('Sin foto limpia: uso la imagen de respaldo.'); }
+      else log('Sin foto limpia: publico sin imagen.');
+    } catch (e) { log('Imagen no subida:', e.message); }
   }
 
   const post = await crearPost({ titulo: nota.titulo, descripcion: nota.descripcion, cuerpoHtml, categoriaIds: catIds, mediaId });
