@@ -53,6 +53,41 @@ const FORZAR_NOTA = env('AUTO_FORZAR_NOTA', '');
 const REVISAR_MARCA = esSi(env('AUTO_REVISAR_MARCA_AGUA', 'si'));
 const MOSTRAR_FUENTE = esSi(env('AUTO_MOSTRAR_FUENTE', 'si'));     // crédito visible (texto y pie de foto)
 
+// Temas que NO se toman de ciertos medios (p. ej. TuNota sella las notas de la ENEE).
+// Formato de AUTO_EXCLUIR: Medio|palabra1,palabra2 ; Otro medio|palabra
+const EXCLUSIONES = env('AUTO_EXCLUIR',
+  'TuNota|ENEE,Empresa Nacional de Energía Eléctrica,Empresa Nacional de Energia Electrica')
+  .split(';').map(par => {
+    const [medio, palabras = ''] = par.split('|').map(x => x.trim());
+    return { medio: claveMedio(medio), palabras: palabras.split(',').map(x => x.trim()).filter(Boolean) };
+  }).filter(e => e.medio && e.palabras.length);
+
+// "Tu Nota", "TuNota", "tunota.com" → "tunota"
+function claveMedio(m) {
+  return quitarTildesBasico(m).replace(/\.(com|hn|net|org)\b.*$/, '').replace(/[^a-z0-9]/g, '');
+}
+
+function quitarTildesBasico(t) {
+  return String(t || '').normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase().trim();
+}
+
+// Devuelve la palabra que provocó la exclusión, o null
+export function temaExcluido(fuente, ...textos) {
+  const medio = claveMedio(fuente);
+  for (const e of EXCLUSIONES) {
+    if (e.medio !== medio) continue;
+    const texto = textos.filter(Boolean).join(' ');
+    for (const palabra of e.palabras) {
+      // "ENEE" en mayúsculas exactas (evita falsos positivos); el resto sin importar mayúsculas ni tildes
+      const hit = /^[A-Z]{2,6}$/.test(palabra)
+        ? new RegExp(`\\b${palabra}\\b`).test(texto)
+        : quitarTildesBasico(texto).includes(quitarTildesBasico(palabra));
+      if (hit) return palabra;
+    }
+  }
+  return null;
+}
+
 const FUENTES_POR_DEFECTO = [
   { nombre: 'La Tribuna', url: 'https://www.latribuna.hn', rss: 'https://www.latribuna.hn/feed/' },
   { nombre: 'El Heraldo', url: 'https://www.elheraldo.hn' },
@@ -622,6 +657,8 @@ async function procesarCandidato(cand, categorias, enlacesUsados, { ignorarAntig
   const art = extraerArticulo(html, cand.link);
 
   if (art.texto.length < 400) return { saltar: 'texto muy corto o detrás de un muro de pago' };
+  const temaEx = temaExcluido(cand.fuente, cand.titulo, art.titulo, art.texto);
+  if (temaEx) return { saltar: `${cand.fuente} no se usa para este tema ("${temaEx}")` };
   const h = horasDesde(art.fecha);
   if (!ignorarAntiguedad && h !== null && h > MAX_HORAS) return { saltar: `es de hace ${Math.round(h)} horas` };
   if (enlacesUsados.has(normalizarUrl(art.url))) return { saltar: 'ya publicada (mismo enlace)' };
@@ -766,7 +803,13 @@ async function main() {
   const fuentes = leerFuentes();
   const listas = await Promise.all(fuentes.map(candidatosDeFuente));
   listas.forEach((l, i) => log(`[${fuentes[i].nombre}] ${l.length} titulares`));
-  const candidatos = listas.flat().filter(c => !recientes.enlaces.has(normalizarUrl(c.link)));
+  const candidatos = listas.flat()
+    .filter(c => !recientes.enlaces.has(normalizarUrl(c.link)))
+    .filter(c => {
+      const tema = temaExcluido(c.fuente, c.titulo, c.link.replace(/[-/_.]/g, ' ').toUpperCase());
+      if (tema) log(`Excluida (${c.fuente}, tema "${tema}"): ${c.titulo}`);
+      return !tema;
+    });
   if (!candidatos.length) {
     log('No hay titulares nuevos.');
     return;
