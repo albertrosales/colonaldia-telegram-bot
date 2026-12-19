@@ -777,16 +777,20 @@ async function main() {
     const respaldo = env('GEMINI_MODELOS_RESPALDO', 'gemini-3.5-flash,gemini-flash-latest,gemini-flash-lite-latest')
       .split(',').map(m => m.trim()).filter(Boolean);
     const original = openai.chat.completions.create.bind(openai.chat.completions);
+    const modelosAgotados = new Set();
     openai.chat.completions.create = async (params, opts) => {
-      const modelos = [params.model, ...respaldo.filter(m => m !== params.model)];
+      const modelos = [params.model, ...respaldo.filter(m => m !== params.model)].filter(m => !modelosAgotados.has(m));
+      if (!modelos.length) throw new Error('quota: todos los modelos de Gemini sin cuota diaria (RESOURCE_EXHAUSTED)');
       let ultimo;
       for (const modelo of modelos) {
         try {
-          return await original({ ...params, model: modelo }, opts);
+          // Sin reintentos internos: si un modelo falla pasamos rápido al siguiente
+          return await original({ ...params, model: modelo }, { ...opts, maxRetries: modelo === modelos.at(-1) ? 2 : 0 });
         } catch (e) {
           ultimo = e;
           // Saturado, inexistente o sin cuota diaria (cada modelo tiene su propia cuota gratis): probar otro
           if (!esErrorTemporal(e) && !esCuotaAgotada(e) && !/404|not.?found|no longer available/i.test(`${e.status} ${e.message}`)) throw e;
+          if (esCuotaAgotada(e)) modelosAgotados.add(modelo);   // no volver a intentarlo en esta corrida
           log(`Modelo ${modelo} no disponible (${String(e.message).slice(0, 70)}); pruebo otro.`);
         }
       }
