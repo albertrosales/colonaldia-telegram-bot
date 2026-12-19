@@ -368,6 +368,10 @@ async function limpiarDeportes(categorias) {
   if (arreglados) await avisar(`🧹 Quité Internacionales/Nacionales a ${arreglados} nota(s) de deportes. Ahora están solo en Deportes.`);
 }
 
+function esCuotaAgotada(e) {
+  return /quota|RESOURCE_EXHAUSTED|per day/i.test(`${e?.message}`) && !/credit|billing/i.test(`${e?.message}`.replace(/check your plan and billing details/i, ''));
+}
+
 // Errores pasajeros de la IA (saturación, cortes): no vale la pena avisar, la próxima corrida reintenta
 function esErrorTemporal(e) {
   // Falta de saldo o cuota agotada NO es pasajero: hay que avisar
@@ -473,7 +477,7 @@ async function recortarMarca(buffer, zona) {
 let primeraConMarca = null;   // foto original: se usa si todas tienen marca de agua
 async function elegirImagenLimpia(urls) {
   primeraConMarca = null;
-  for (const url of urls.slice(0, 6)) {
+  for (const url of urls.slice(0, 3)) {
     let buffer;
     try { buffer = await prepararImagen(url); } catch (e) { log('Foto descartada:', e.message); continue; }
     primeraConMarca ??= buffer;
@@ -781,7 +785,8 @@ async function main() {
           return await original({ ...params, model: modelo }, opts);
         } catch (e) {
           ultimo = e;
-          if (!esErrorTemporal(e) && !/404|not.?found|no longer available/i.test(`${e.status} ${e.message}`)) throw e;
+          // Saturado, inexistente o sin cuota diaria (cada modelo tiene su propia cuota gratis): probar otro
+          if (!esErrorTemporal(e) && !esCuotaAgotada(e) && !/404|not.?found|no longer available/i.test(`${e.status} ${e.message}`)) throw e;
           log(`Modelo ${modelo} no disponible (${String(e.message).slice(0, 70)}); pruebo otro.`);
         }
       }
@@ -895,7 +900,12 @@ async function main() {
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
   main().catch(async e => {
     console.error(e);
-    if (!esErrorTemporal(e)) await avisar(`⚠️ Autonoticias falló: ${esc(e.message)}`);
+    if (esCuotaAgotada(e)) {
+      // Sin cuota: avisar solo una vez cada 3 horas, no en cada corrida
+      const ahora = new Date();
+      if (ahora.getUTCHours() % 3 === 0 && ahora.getUTCMinutes() < 20)
+        await avisar('⚠️ Autonoticias: se acabó la cuota gratis diaria de Gemini en todos los modelos. Se reanuda solo cuando Google la reinicie.');
+    } else if (!esErrorTemporal(e)) await avisar(`⚠️ Autonoticias falló: ${esc(String(e.message).slice(0, 500))}`);
     process.exit(1);
   });
 }
